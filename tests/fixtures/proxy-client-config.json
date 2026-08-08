@@ -1,0 +1,22 @@
+{
+  "outbounds": [
+    {
+      "tag": "original-name",
+      "protocol": "socks",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 1080
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {}
+    },
+    {
+      "tag": "blocked",
+      "protocol": "blackhole",
+      "settings": {}
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "outbounds": [
+    {
+      "protocol": "socks",
+      "settings": {"address": "127.0.0.1", "port": 1080}
+    },
+    {
+      "protocol": "http",
+      "settings": {"address": "127.0.0.1", "port": 8080}
+    }
+  ]
+}
