@@ -4,7 +4,9 @@
 VLESS + TCP + REALITY + Vision 节点。脚本支持：
 
 - 交互式配置或完整命令行参数；
-- 通过 `geosite:*` 规则把指定网站送入 Cloudflare WARP 出口；
+- 常驻交互式主菜单，执行操作后自动回到菜单，只有选择退出才结束；
+- WARP 出口、第三方代理出口与 `geosite:*` 分流规则分别管理；
+- 可导入 Xray 出站 JSON 或完整客户端配置，并把网站分流至导入的代理；
 - IPv4 优先或 IPv6 优先（同时应用于直连和 WARP 出口）；
 - 默认使用 Linux 双栈通配地址监听，同一端口可接收 IPv4 和 IPv6 客户端；
 - 选择、查看和更新 Xray Core Release 版本；
@@ -31,7 +33,8 @@ chmod +x xray-node.sh
 sudo ./xray-node.sh
 ```
 
-直接执行会显示交互菜单。全自动安装示例：
+直接执行会显示常驻交互菜单。核心节点、WARP、第三方代理和分流规则均有独立入口。
+全自动安装示例：
 
 ```bash
 sudo ./xray-node.sh install \
@@ -49,7 +52,35 @@ sudo ./xray-node.sh install \
 
 首次启用 WARP 会注册一个 Cloudflare WARP 设备。交互模式会显示条款链接并询问；
 非交互模式必须显式传入 `--accept-warp-tos`。WARP 采用 Xray 内置的用户态
-WireGuard 出口，仅命中所填 `geosite` 的流量会经过 WARP，不会改写 VPS 的系统默认路由。
+WireGuard 出口，不会改写 VPS 的系统默认路由。启用后，再从“分流规则”菜单把需要的
+`geosite` 指向 `warp`。
+
+## WARP、代理出口与分流
+
+菜单中的三部分相互独立：
+
+1. “WARP 出口”只负责注册、启用或停用 WARP；停用时保留账号和分流规则。
+2. “第三方代理”负责导入、列出和删除代理出口。
+3. “分流规则”负责把一组 `geosite` 指向 `warp`、`block`、`direct` 或某个
+   `proxy-*` 出口。未命中的流量默认直连。
+
+第三方代理导入支持以下输入：
+
+- 单个 Xray outbound JSON 对象；
+- 包含一个代理出站的 Xray 完整客户端配置；
+- 通过菜单向导填写 SOCKS5 或 HTTP 代理。
+
+可导入的 Xray 出站协议包括 VLESS、VMess、Trojan、Shadowsocks、SOCKS、HTTP、
+Hysteria 和 WireGuard。导入文件中应只有一个受支持的代理出站；常见完整配置里的
+`direct`、`block` 等基础出口会自动忽略。脚本会重写唯一 `tag`、拒绝依赖其他 tag
+的链式配置，并在启用前运行 Xray 配置验证。
+
+节点分享链接的非标准扩展较多，脚本不会把凭据提交给在线订阅转换服务。可先通过原客户端
+导出 Xray JSON，再从本菜单导入。HTTP 和 SOCKS5 自身不加密，不应直接用于不可信公网。
+
+每个出口对应一条可反复替换的 geosite 规则。例如导入名为 `tokyo` 的节点后，可在
+分流菜单中选择 `proxy-tokyo`，填写 `google,netflix`。若代理不可用，命中的流量会失败，
+不会静默回退到直连。
 
 ## 常用操作
 
@@ -63,11 +94,16 @@ sudo ./xray-node.sh update --xray-version v26.7.28
 # 查看近期可选版本
 ./xray-node.sh versions
 
-# 修改分流、IP 优先级、端口或 SNI，默认保留原 UUID/REALITY 密钥
+# 修改 IP 优先级、端口或 SNI，默认保留原 UUID/REALITY 密钥
 sudo ./xray-node.sh configure
 
 # 明确生成一套新身份；旧客户端链接将失效
 sudo ./xray-node.sh configure --regenerate-identity
+
+# 分别打开 WARP、分流和第三方代理管理菜单
+sudo ./xray-node.sh warp
+sudo ./xray-node.sh routing
+sudo ./xray-node.sh proxy
 
 # 查看状态或重新打印客户端链接
 sudo ./xray-node.sh status
@@ -96,6 +132,8 @@ sudo ./xray-node.sh client
   目标为 CDN 时被扫描滥用的风险；SNI 仍应选择 VPS 能稳定访问、TLS 1.3 行为合适的站点。
 - 节点状态和 WARP 凭据保存在 `/etc/xray-node`，权限为 root-only；Xray 配置为
   `root:xray 0640`。请像保护密码一样保护这些文件。
+- 导入的代理凭据保存在 `/etc/xray-node/proxies`，分流规则保存在
+  `/etc/xray-node/routes.conf`，两者同样只允许 root 读取。
 - 每次覆盖现有安装前会在 `/etc/xray-node/backups` 留下快照。脚本不会自动删除旧快照。
 
 完整参数可运行：

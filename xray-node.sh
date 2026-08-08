@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2030,SC2031 # WORK_DIR is intentionally isolated in menu-action subshells.
 
 set -Eeuo pipefail
 umask 077
@@ -7,6 +8,8 @@ readonly PROGRAM_NAME="${0##*/}"
 readonly STATE_DIR="${XRAY_NODE_STATE_DIR:-/etc/xray-node}"
 readonly STATE_FILE="${STATE_DIR}/state.env"
 readonly WARP_DIR="${STATE_DIR}/warp"
+readonly PROXY_DIR="${STATE_DIR}/proxies"
+readonly ROUTES_FILE="${STATE_DIR}/routes.conf"
 readonly BACKUP_DIR="${STATE_DIR}/backups"
 readonly CONFIG_DIR="${XRAY_CONFIG_DIR:-/usr/local/etc/xray}"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.json"
@@ -30,6 +33,7 @@ SERVER_ADDRESS=""
 IP_PREFERENCE=""
 WARP_ENABLED=""
 WARP_GEOSITES=""
+WARP_GEOSITES_EXPLICIT=0
 FIREWALL_MODE=""
 WORK_DIR=""
 XRAY_RELEASE_DIR=""
@@ -63,12 +67,15 @@ trap cleanup EXIT
 usage() {
   cat <<'EOF'
 Usage:
-  xray-node.sh [install|configure|update|status|client|versions] [options]
+  xray-node.sh [install|configure|update|warp|routing|proxy|status|client|versions] [options]
 
 Actions:
   install       Install or upgrade Xray and write the node configuration.
   configure     Rebuild the configuration while preserving the node identity.
   update        Update only Xray Core and geodata.
+  warp          Open the independent WARP outbound manager.
+  routing       Open the geosite routing-rule manager.
+  proxy         Import or manage third-party proxy outbounds.
   status        Show the installed version and service status.
   client        Print the VLESS REALITY client URI.
   versions      List recent Xray Core release versions.
@@ -104,7 +111,7 @@ need_value() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      install|configure|update|status|client|versions)
+      install|configure|update|warp|routing|proxy|status|client|versions)
         (( ACTION_EXPLICIT == 0 )) || die "only one action may be specified"
         ACTION="$1"
         ACTION_EXPLICIT=1
@@ -137,6 +144,7 @@ parse_args() {
       --warp-geosite)
         need_value "$@"
         WARP_GEOSITES="$2"
+        WARP_GEOSITES_EXPLICIT=1
         shift
         ;;
       --accept-warp-tos)
@@ -198,7 +206,7 @@ acquire_lock() {
 install_dependencies() {
   local missing=()
   local command_name
-  for command_name in curl unzip openssl sha256sum; do
+  for command_name in curl unzip openssl sha256sum jq; do
     command -v "$command_name" >/dev/null 2>&1 || missing+=("$command_name")
   done
   (( ${#missing[@]} == 0 )) && return
@@ -207,20 +215,20 @@ install_dependencies() {
   if command -v apt-get >/dev/null 2>&1; then
     apt-get update
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates curl unzip openssl
+      ca-certificates curl unzip openssl jq
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y ca-certificates curl unzip openssl
+    dnf install -y ca-certificates curl unzip openssl jq
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y ca-certificates curl unzip openssl
+    yum install -y ca-certificates curl unzip openssl jq
   elif command -v zypper >/dev/null 2>&1; then
-    zypper --non-interactive install ca-certificates curl unzip openssl
+    zypper --non-interactive install ca-certificates curl unzip openssl jq
   elif command -v pacman >/dev/null 2>&1; then
-    pacman -Sy --noconfirm ca-certificates curl unzip openssl
+    pacman -Sy --noconfirm ca-certificates curl unzip openssl jq
   else
-    die "unsupported package manager; install curl, unzip, openssl, and sha256sum manually"
+    die "unsupported package manager; install curl, unzip, openssl, jq, and sha256sum manually"
   fi
 
-  for command_name in curl unzip openssl sha256sum; do
+  for command_name in curl unzip openssl sha256sum jq; do
     command -v "$command_name" >/dev/null 2>&1 || die "required command is still missing: $command_name"
   done
 }
@@ -431,31 +439,7 @@ prompt_yes_no() {
   fi
 }
 
-interactive_action_menu() {
-  (( NON_INTERACTIVE == 0 && ACTION_EXPLICIT == 0 )) || return 0
-  [[ -t 0 ]] || return 0
-  cat <<'EOF'
-
-Xray node manager
-  1) Install or reconfigure
-  2) Update Xray Core
-  3) Show status
-  4) Print client URI
-  5) List recent Xray versions
-EOF
-  local choice
-  read -r -p 'Select [1]: ' choice
-  case "${choice:-1}" in
-    1) ACTION='install' ;;
-    2) ACTION='update' ;;
-    3) ACTION='status' ;;
-    4) ACTION='client' ;;
-    5) ACTION='versions' ;;
-    *) die "invalid menu selection" ;;
-  esac
-}
-
-apply_defaults_and_prompt() {
+apply_saved_defaults() {
   PORT="${PORT:-${SAVED_PORT:-$DEFAULT_PORT}}"
   SNI="${SNI:-${SAVED_SNI:-$DEFAULT_SNI}}"
   SERVER_ADDRESS="${SERVER_ADDRESS:-${SAVED_SERVER_ADDRESS:-}}"
@@ -463,16 +447,16 @@ apply_defaults_and_prompt() {
   WARP_ENABLED="${WARP_ENABLED:-${SAVED_WARP_ENABLED:-off}}"
   WARP_GEOSITES="${WARP_GEOSITES:-${SAVED_WARP_GEOSITES:-geosite:google}}"
   FIREWALL_MODE="${FIREWALL_MODE:-${SAVED_FIREWALL_MODE:-auto}}"
+}
+
+apply_defaults_and_prompt() {
+  apply_saved_defaults
 
   (( NON_INTERACTIVE == 0 )) || return 0
   [[ -t 0 ]] || return 0
   prompt_value PORT 'Inbound TCP port' "$PORT"
   prompt_value SNI 'REALITY SNI domain' "$SNI"
   prompt_value IP_PREFERENCE 'IP preference (4 or 6)' "$IP_PREFERENCE"
-  prompt_yes_no WARP_ENABLED 'Enable WARP outbound?' "$WARP_ENABLED"
-  if [[ "$WARP_ENABLED" == "on" ]]; then
-    prompt_value WARP_GEOSITES 'Geosite names routed through WARP (comma separated)' "$WARP_GEOSITES"
-  fi
   prompt_value FIREWALL_MODE 'Firewall mode (auto/ufw/firewalld/iptables/none)' "$FIREWALL_MODE"
   prompt_value XRAY_VERSION 'Xray Core version (latest or vX.Y.Z)' "$XRAY_VERSION"
   prompt_value SERVER_ADDRESS 'Public server IP/domain for client URI (empty = auto detect)' "$SERVER_ADDRESS"
@@ -521,8 +505,65 @@ normalize_geosites() {
     (( existing == 1 )) && continue
     result="${result:+${result},}${token}"
   done
-  [[ -n "$result" ]] || die "at least one geosite is required when WARP is enabled"
+  [[ -n "$result" ]] || die "at least one geosite is required"
   printf '%s\n' "$result"
+}
+
+validate_outbound_tag() {
+  [[ "$1" =~ ^(direct|block|warp|proxy-[a-z0-9][a-z0-9-]{0,31})$ ]]
+}
+
+ensure_managed_state() {
+  install -d -m 0700 "$STATE_DIR" "$PROXY_DIR"
+  if [[ ! -f "$ROUTES_FILE" ]]; then
+    local legacy_geosites=''
+    if [[ "$SAVED_WARP_ENABLED" == "on" && -n "$SAVED_WARP_GEOSITES" ]]; then
+      legacy_geosites="$(normalize_geosites "$SAVED_WARP_GEOSITES")"
+    fi
+    if [[ -n "$legacy_geosites" ]]; then
+      printf 'warp|%s\n' "$legacy_geosites" >"$ROUTES_FILE"
+    else
+      : >"$ROUTES_FILE"
+    fi
+  fi
+  chmod 0600 "$ROUTES_FILE"
+
+  if (( WARP_GEOSITES_EXPLICIT == 1 )); then
+    set_route_record warp "$(normalize_geosites "$WARP_GEOSITES")"
+  fi
+}
+
+set_route_record() {
+  local outbound_tag="$1"
+  local geosites="$2"
+  validate_outbound_tag "$outbound_tag" || die "invalid route outbound tag: $outbound_tag"
+  geosites="$(normalize_geosites "$geosites")"
+  install -d -m 0700 "$STATE_DIR"
+  [[ -f "$ROUTES_FILE" ]] || : >"$ROUTES_FILE"
+  local temporary="${ROUTES_FILE}.new"
+  awk -F'|' -v tag="$outbound_tag" '$1 != tag && NF == 2 {print $0}' "$ROUTES_FILE" >"$temporary"
+  printf '%s|%s\n' "$outbound_tag" "$geosites" >>"$temporary"
+  chmod 0600 "$temporary"
+  mv -f "$temporary" "$ROUTES_FILE"
+}
+
+remove_route_record() {
+  local outbound_tag="$1"
+  [[ -f "$ROUTES_FILE" ]] || return 0
+  local temporary="${ROUTES_FILE}.new"
+  awk -F'|' -v tag="$outbound_tag" '$1 != tag && NF == 2 {print $0}' "$ROUTES_FILE" >"$temporary"
+  chmod 0600 "$temporary"
+  mv -f "$temporary" "$ROUTES_FILE"
+}
+
+outbound_available() {
+  local tag="$1"
+  case "$tag" in
+    direct|block) return 0 ;;
+    warp) [[ "$WARP_ENABLED" == "on" && -s "${WARP_DIR}/wgcf-profile.conf" ]] ;;
+    proxy-*) [[ -s "${PROXY_DIR}/${tag}.json" ]] ;;
+    *) return 1 ;;
+  esac
 }
 
 validate_settings() {
@@ -725,21 +766,55 @@ json_warp_outbound() {
 EOF
 }
 
-write_config() {
-  local output="$1"
-  local warp_outbound='' warp_rule=''
-  if [[ "$WARP_ENABLED" == "on" ]]; then
-    warp_outbound="$(json_warp_outbound)"
-    warp_rule="$(cat <<EOF
+json_imported_outbounds() {
+  [[ -d "$PROXY_DIR" ]] || return 0
+  local proxy_file tag
+  local files=()
+  shopt -s nullglob
+  files=("${PROXY_DIR}"/proxy-*.json)
+  shopt -u nullglob
+  for proxy_file in "${files[@]}"; do
+    tag="$(basename "$proxy_file" .json)"
+    validate_outbound_tag "$tag" || die "invalid imported proxy filename: $proxy_file"
+    printf ',\n'
+    jq -c --arg expected "$tag" '
+      if type != "object" or .tag != $expected then
+        error("proxy tag does not match its filename")
+      else . end
+    ' "$proxy_file"
+  done
+}
+
+json_managed_route_rules() {
+  [[ -f "$ROUTES_FILE" ]] || return 0
+  local outbound_tag geosites
+  while IFS='|' read -r outbound_tag geosites; do
+    [[ -n "$outbound_tag" && -n "$geosites" ]] || continue
+    validate_outbound_tag "$outbound_tag" || die "invalid outbound tag in routes file: $outbound_tag"
+    normalize_geosites "$geosites" >/dev/null
+    if ! outbound_available "$outbound_tag"; then
+      warn "route for unavailable outbound '${outbound_tag}' is inactive"
+      continue
+    fi
+    cat <<EOF
       {
         "type": "field",
-        "domain": $(json_geosite_array "$WARP_GEOSITES"),
-        "outboundTag": "warp",
-        "ruleTag": "geosite-to-warp"
+        "domain": $(json_geosite_array "$geosites"),
+        "outboundTag": "${outbound_tag}",
+        "ruleTag": "geosite-to-${outbound_tag}"
       },
 EOF
-)"
+  done <"$ROUTES_FILE"
+}
+
+write_config() {
+  local output="$1"
+  local warp_outbound='' imported_outbounds='' managed_rules=''
+  if [[ "$WARP_ENABLED" == "on" ]]; then
+    warp_outbound="$(json_warp_outbound)"
   fi
+  imported_outbounds="$(json_imported_outbounds)"
+  managed_rules="$(json_managed_route_rules)"
 
   cat >"$output" <<EOF
 {
@@ -797,7 +872,7 @@ EOF
       "settings": {
         "targetStrategy": "$(direct_strategy)"
       }
-    }${warp_outbound},
+    }${warp_outbound}${imported_outbounds},
     {
       "tag": "block",
       "protocol": "blackhole",
@@ -807,7 +882,7 @@ EOF
   "routing": {
     "domainStrategy": "IPIfNonMatch",
     "rules": [
-${warp_rule}      {
+${managed_rules}      {
         "type": "field",
         "ip": ["geoip:private"],
         "outboundTag": "block",
@@ -1038,6 +1113,357 @@ check_reality_target() {
   fi
 }
 
+rebuild_installed_configuration() {
+  [[ -x "$XRAY_BIN" ]] || die "Xray is not installed; run the install action first"
+  validate_settings
+  create_service_user
+  prepare_warp_profile
+  make_work_dir
+
+  local candidate_config="${WORK_DIR}/config.json"
+  local candidate_service="${WORK_DIR}/xray.service"
+  write_config "$candidate_config"
+  write_service_file "$candidate_service"
+  validate_config "$XRAY_BIN" "$candidate_config" "$ASSET_DIR"
+  local snapshot
+  snapshot="$(snapshot_existing_installation)"
+  if ! commit_configuration "$candidate_config" "$candidate_service"; then
+    restore_snapshot "$snapshot"
+    die "failed to install the configuration; the previous configuration was restored when available"
+  fi
+  start_service_or_rollback "$snapshot"
+  save_state
+}
+
+prepare_manager_context() {
+  require_root
+  require_linux_systemd
+  acquire_lock
+  install_dependencies
+  [[ -x "$XRAY_BIN" ]] || die "Xray is not installed; run the install action first"
+  load_state
+  apply_saved_defaults
+  ensure_managed_state
+  validate_settings
+}
+
+apply_manager_change() {
+  if (
+    local WORK_DIR=''
+    trap cleanup EXIT
+    rebuild_installed_configuration
+  ); then
+    info "Xray configuration was updated"
+    return 0
+  fi
+  warn "the change was not activated"
+  return 1
+}
+
+pause_menu() {
+  [[ -t 0 ]] || return 0
+  read -r -p '按 Enter 返回菜单...' _
+}
+
+list_proxy_outbounds() {
+  printf '%-28s %-14s %s\n' 'TAG' 'PROTOCOL' 'SERVER'
+  [[ -d "$PROXY_DIR" ]] || return 0
+  local proxy_file tag protocol server
+  local files=()
+  shopt -s nullglob
+  files=("${PROXY_DIR}"/proxy-*.json)
+  shopt -u nullglob
+  for proxy_file in "${files[@]}"; do
+    tag="$(basename "$proxy_file" .json)"
+    protocol="$(jq -r '.protocol // "?"' "$proxy_file")"
+    server="$(jq -r '.settings.address // .settings.peers[0].endpoint // "-"' "$proxy_file")"
+    printf '%-28s %-14s %s\n' "$tag" "$protocol" "$server"
+  done
+}
+
+list_available_outbounds() {
+  printf '  %-28s %s\n' direct 'Direct connection (default when no rule matches)'
+  printf '  %-28s %s\n' block 'Block matching domains'
+  if [[ "$WARP_ENABLED" == "on" ]]; then
+    printf '  %-28s %s\n' warp 'Cloudflare WARP'
+  else
+    printf '  %-28s %s\n' warp 'Cloudflare WARP (currently disabled)'
+  fi
+  local proxy_file tag protocol
+  local files=()
+  shopt -s nullglob
+  files=("${PROXY_DIR}"/proxy-*.json)
+  shopt -u nullglob
+  for proxy_file in "${files[@]}"; do
+    tag="$(basename "$proxy_file" .json)"
+    protocol="$(jq -r '.protocol // "?"' "$proxy_file")"
+    printf '  %-28s Imported %s proxy\n' "$tag" "$protocol"
+  done
+}
+
+list_route_records() {
+  printf '%-28s %s\n' 'OUTBOUND' 'GEOSITES'
+  if [[ ! -s "$ROUTES_FILE" ]]; then
+    printf '%s\n' '(No custom geosite routes; unmatched traffic uses direct.)'
+    return 0
+  fi
+  local outbound_tag geosites state
+  while IFS='|' read -r outbound_tag geosites; do
+    [[ -n "$outbound_tag" && -n "$geosites" ]] || continue
+    state='active'
+    outbound_available "$outbound_tag" || state='inactive'
+    printf '%-28s %s [%s]\n' "$outbound_tag" "$geosites" "$state"
+  done <"$ROUTES_FILE"
+}
+
+run_warp_manager() {
+  prepare_manager_context
+  if (( NON_INTERACTIVE == 1 )) || [[ ! -t 0 ]]; then
+    [[ "$WARP_ENABLED" == "on" || "$WARP_ENABLED" == "off" ]] \
+      || die "the warp action requires --warp on or --warp off in non-interactive mode"
+    apply_manager_change
+    return
+  fi
+
+  while true; do
+    printf '\nWARP 出口管理（当前：%s）\n' "$WARP_ENABLED"
+    cat <<'EOF'
+  1) 启用 WARP 出口
+  2) 停用 WARP 出口（保留凭据和分流规则）
+  3) 查看 WARP 配置状态
+  0) 返回主菜单
+EOF
+    local choice
+    read -r -p '请选择：' choice
+    case "$choice" in
+      1)
+        WARP_ENABLED='on'
+        if apply_manager_change; then
+          info "WARP is enabled; add geosite rules from the routing manager"
+        else
+          load_state
+          WARP_ENABLED="${SAVED_WARP_ENABLED:-off}"
+        fi
+        pause_menu
+        ;;
+      2)
+        WARP_ENABLED='off'
+        if ! apply_manager_change; then
+          load_state
+          WARP_ENABLED="${SAVED_WARP_ENABLED:-on}"
+        fi
+        pause_menu
+        ;;
+      3)
+        if [[ -s "${WARP_DIR}/wgcf-profile.conf" ]]; then
+          printf 'Profile: ready (%s)\n' "${WARP_DIR}/wgcf-profile.conf"
+        else
+          printf 'Profile: not registered\n'
+        fi
+        pause_menu
+        ;;
+      0) return ;;
+      *) warn "invalid menu selection"; pause_menu ;;
+    esac
+  done
+}
+
+run_routing_manager() {
+  prepare_manager_context
+  [[ -t 0 && $NON_INTERACTIVE -eq 0 ]] || die "routing management requires an interactive terminal"
+  while true; do
+    printf '\nGeosite 分流管理\n'
+    cat <<'EOF'
+  1) 查看分流规则
+  2) 为一个出口新增或替换规则
+  3) 删除分流规则
+  4) 查看可用出口
+  0) 返回主菜单
+EOF
+    local choice outbound_tag geosites backup
+    read -r -p '请选择：' choice
+    case "$choice" in
+      1) list_route_records; pause_menu ;;
+      2)
+        list_available_outbounds
+        read -r -p 'Outbound tag: ' outbound_tag
+        validate_outbound_tag "$outbound_tag" || { warn "invalid outbound tag"; pause_menu; continue; }
+        outbound_available "$outbound_tag" || { warn "enable or import this outbound first"; pause_menu; continue; }
+        read -r -p 'Geosite names (comma separated): ' geosites
+        geosites="$(normalize_geosites "$geosites")"
+        make_work_dir
+        backup="${WORK_DIR}/routes.conf.backup"
+        cp -a "$ROUTES_FILE" "$backup"
+        set_route_record "$outbound_tag" "$geosites"
+        if ! apply_manager_change; then
+          cp -a "$backup" "$ROUTES_FILE"
+        fi
+        pause_menu
+        ;;
+      3)
+        list_route_records
+        read -r -p 'Outbound tag to remove: ' outbound_tag
+        validate_outbound_tag "$outbound_tag" || { warn "invalid outbound tag"; pause_menu; continue; }
+        prompt_yes_no ROUTE_DELETE_CONFIRM "Delete the route for ${outbound_tag}?" off
+        [[ "$ROUTE_DELETE_CONFIRM" == "on" ]] || { info "cancelled"; pause_menu; continue; }
+        make_work_dir
+        backup="${WORK_DIR}/routes.conf.backup"
+        cp -a "$ROUTES_FILE" "$backup"
+        remove_route_record "$outbound_tag"
+        if ! apply_manager_change; then
+          cp -a "$backup" "$ROUTES_FILE"
+        fi
+        pause_menu
+        ;;
+      4) list_available_outbounds; pause_menu ;;
+      0) return ;;
+      *) warn "invalid menu selection"; pause_menu ;;
+    esac
+  done
+}
+
+normalize_proxy_tag() {
+  local name="${1,,}"
+  name="$(sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-+/-/g' <<<"$name")"
+  [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "proxy name must produce 1-32 lowercase letters, numbers, or hyphens"
+  printf 'proxy-%s\n' "$name"
+}
+
+install_proxy_candidate() {
+  local candidate="$1"
+  local tag="$2"
+  local target="${PROXY_DIR}/${tag}.json"
+  [[ ! -e "$target" ]] || die "proxy '${tag}' already exists; delete it before importing a replacement"
+  chmod 0600 "$candidate"
+  mv "$candidate" "$target"
+  if ! apply_manager_change; then
+    rm -f -- "$target"
+    return 1
+  fi
+  info "Imported proxy outbound: $tag"
+}
+
+normalize_proxy_json() {
+  local source_file="$1"
+  local candidate="$2"
+  local tag="$3"
+  jq -ce --arg tag "$tag" '
+    def supported($protocol):
+      ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "wireguard"]
+      | index($protocol) != null;
+    def candidates:
+      if type == "object" and has("outbounds") then .outbounds
+      elif type == "array" then .
+      elif type == "object" and has("protocol") then [.]
+      else error("expected an outbound object, an outbound array, or a full Xray config") end;
+    [candidates[] | select(supported(.protocol))]
+    | if length != 1 then error("the source must contain exactly one supported proxy outbound") else .[0] end
+    | if (.proxySettings? != null) or (.streamSettings.sockopt.dialerProxy? != null)
+      then error("outbound references to other tags are not supported") else . end
+    | .tag = $tag
+  ' "$source_file" >"$candidate"
+}
+
+import_proxy_json() {
+  local source name tag source_file candidate
+  read -r -p 'Local JSON path or HTTPS URL: ' source
+  prompt_value name 'Proxy name (letters/numbers/hyphens)' 'upstream'
+  tag="$(normalize_proxy_tag "$name")"
+  make_work_dir
+  source_file="${WORK_DIR}/proxy-source.json"
+  candidate="${WORK_DIR}/${tag}.json"
+  if [[ "$source" == https://* ]]; then
+    curl_download "$source" "$source_file"
+  elif [[ -f "$source" ]]; then
+    cp "$source" "$source_file"
+  else
+    die "proxy JSON source was not found"
+  fi
+
+  normalize_proxy_json "$source_file" "$candidate" "$tag"
+  install_proxy_candidate "$candidate" "$tag"
+}
+
+add_guided_proxy() {
+  local protocol="$1"
+  local name tag address port user password candidate
+  prompt_value name 'Proxy name (letters/numbers/hyphens)' "$protocol"
+  tag="$(normalize_proxy_tag "$name")"
+  read -r -p 'Server address: ' address
+  read -r -p 'Server port: ' port
+  validate_server_address "$address" || die "invalid proxy server address"
+  validate_port "$port" || die "invalid proxy server port"
+  read -r -p 'Username (empty for no authentication): ' user
+  password=''
+  if [[ -n "$user" ]]; then
+    read -r -s -p 'Password: ' password
+    printf '\n'
+  fi
+  make_work_dir
+  candidate="${WORK_DIR}/${tag}.json"
+  jq -n -c --arg tag "$tag" --arg protocol "$protocol" --arg address "$address" \
+    --argjson port "$port" --arg user "$user" --arg pass "$password" '
+      {
+        tag: $tag,
+        protocol: $protocol,
+        settings: ({address: $address, port: $port}
+          + if $user == "" then {} else {user: $user, pass: $pass} end)
+      }
+    ' >"$candidate"
+  install_proxy_candidate "$candidate" "$tag"
+}
+
+delete_proxy_outbound() {
+  local tag target backup routes_backup
+  list_proxy_outbounds
+  read -r -p 'Proxy tag to delete: ' tag
+  [[ "$tag" =~ ^proxy-[a-z0-9][a-z0-9-]{0,31}$ ]] || die "invalid proxy tag"
+  target="${PROXY_DIR}/${tag}.json"
+  [[ -f "$target" ]] || die "proxy not found: $tag"
+  prompt_yes_no PROXY_DELETE_CONFIRM "Delete ${tag} and its routing rule?" off
+  [[ "$PROXY_DELETE_CONFIRM" == "on" ]] || { info "cancelled"; return 0; }
+  install -d -m 0700 "${BACKUP_DIR}/deleted-proxies"
+  backup="${BACKUP_DIR}/deleted-proxies/${tag}-$(date -u +%Y%m%dT%H%M%SZ).json"
+  make_work_dir
+  routes_backup="${WORK_DIR}/routes.conf.backup"
+  cp -a "$ROUTES_FILE" "$routes_backup"
+  mv "$target" "$backup"
+  remove_route_record "$tag"
+  if ! apply_manager_change; then
+    mv "$backup" "$target"
+    cp -a "$routes_backup" "$ROUTES_FILE"
+    return 1
+  fi
+  info "Deleted proxy; recoverable backup: $backup"
+}
+
+run_proxy_manager() {
+  prepare_manager_context
+  [[ -t 0 && $NON_INTERACTIVE -eq 0 ]] || die "proxy management requires an interactive terminal"
+  while true; do
+    printf '\n第三方代理出口管理\n'
+    cat <<'EOF'
+  1) 查看已导入代理
+  2) 导入 Xray 出站 JSON 或完整客户端配置
+  3) 向导添加 SOCKS5 代理
+  4) 向导添加 HTTP 代理
+  5) 删除已导入代理
+  0) 返回主菜单
+EOF
+    local choice
+    read -r -p '请选择：' choice
+    case "$choice" in
+      1) list_proxy_outbounds; pause_menu ;;
+      2) import_proxy_json; pause_menu ;;
+      3) warn 'SOCKS5 does not encrypt public-network traffic'; add_guided_proxy socks; pause_menu ;;
+      4) warn 'HTTP proxy does not encrypt public-network traffic'; add_guided_proxy http; pause_menu ;;
+      5) delete_proxy_outbound; pause_menu ;;
+      0) return ;;
+      *) warn "invalid menu selection"; pause_menu ;;
+    esac
+  done
+}
+
 run_install() {
   require_root
   require_linux_systemd
@@ -1045,6 +1471,7 @@ run_install() {
   install_dependencies
   load_state
   apply_defaults_and_prompt
+  ensure_managed_state
   validate_settings
   [[ -n "$SERVER_ADDRESS" ]] || detect_public_address
   create_service_user
@@ -1082,26 +1509,12 @@ run_configure() {
   [[ -x "$XRAY_BIN" ]] || die "Xray is not installed; run the install action first"
   load_state
   apply_defaults_and_prompt
+  ensure_managed_state
   validate_settings
   [[ -n "$SERVER_ADDRESS" ]] || detect_public_address
   create_service_user
   generate_identity "$XRAY_BIN"
-  prepare_warp_profile
-  make_work_dir
-
-  local candidate_config="${WORK_DIR}/config.json"
-  local candidate_service="${WORK_DIR}/xray.service"
-  write_config "$candidate_config"
-  write_service_file "$candidate_service"
-  validate_config "$XRAY_BIN" "$candidate_config" "$ASSET_DIR"
-  local snapshot
-  snapshot="$(snapshot_existing_installation)"
-  if ! commit_configuration "$candidate_config" "$candidate_service"; then
-    restore_snapshot "$snapshot"
-    die "failed to install the configuration; the previous configuration was restored when available"
-  fi
-  start_service_or_rollback "$snapshot"
-  save_state
+  rebuild_installed_configuration
   open_firewall_port
   info "Xray configuration was updated"
   printf '\nClient URI:\n'
@@ -1114,6 +1527,9 @@ run_update() {
   acquire_lock
   install_dependencies
   [[ -x "$XRAY_BIN" ]] || die "Xray is not installed; run the install action first"
+  if (( NON_INTERACTIVE == 0 )) && [[ -t 0 ]]; then
+    prompt_value XRAY_VERSION 'Xray Core version (latest or vX.Y.Z)' "$XRAY_VERSION"
+  fi
   download_xray_release
   if [[ -f "$CONFIG_FILE" ]]; then
     validate_config "${XRAY_RELEASE_DIR}/xray" "$CONFIG_FILE" "$XRAY_RELEASE_DIR"
@@ -1145,7 +1561,12 @@ run_status() {
     load_state
     printf 'Port: %s/tcp\nSNI: %s\nIP preference: IPv%s first\nWARP: %s\n' \
       "$SAVED_PORT" "$SAVED_SNI" "$SAVED_IP_PREFERENCE" "$SAVED_WARP_ENABLED"
-    [[ "$SAVED_WARP_ENABLED" == "on" ]] && printf 'WARP geosites: %s\n' "$SAVED_WARP_GEOSITES"
+    [[ -s "$ROUTES_FILE" ]] && printf 'Routing rules: %s\n' "$(awk -F'|' 'NF == 2 {count++} END {print count + 0}' "$ROUTES_FILE")"
+    if [[ -d "$PROXY_DIR" ]]; then
+      local proxy_count
+      proxy_count="$(find "$PROXY_DIR" -maxdepth 1 -type f -name 'proxy-*.json' | wc -l | tr -d ' ')"
+      printf 'Imported proxies: %s\n' "$proxy_count"
+    fi
   fi
 }
 
@@ -1156,17 +1577,74 @@ run_versions() {
     | head -n 12
 }
 
-main() {
-  parse_args "$@"
-  interactive_action_menu
+dispatch_action() {
   case "$ACTION" in
     install) run_install ;;
     configure) run_configure ;;
     update) run_update ;;
+    warp) run_warp_manager ;;
+    routing) run_routing_manager ;;
+    proxy) run_proxy_manager ;;
     status) run_status ;;
     client) require_root; client_uri ;;
     versions) run_versions ;;
   esac
+}
+
+interactive_main_menu() {
+  while true; do
+    cat <<'EOF'
+
+Xray 节点管理
+  1) 安装或重装核心节点
+  2) 修改核心节点（保留 UUID 和 REALITY 密钥）
+  3) 管理 WARP 出口
+  4) 管理 geosite 分流规则
+  5) 导入或管理第三方代理
+  6) 更新 Xray Core
+  7) 查看运行状态
+  8) 显示客户端链接
+  9) 查看近期 Xray 版本
+  0) 退出
+EOF
+    local choice selected_action
+    read -r -p '请选择 [1]：' choice
+    case "${choice:-1}" in
+      1) selected_action='install' ;;
+      2) selected_action='configure' ;;
+      3) selected_action='warp' ;;
+      4) selected_action='routing' ;;
+      5) selected_action='proxy' ;;
+      6) selected_action='update' ;;
+      7) selected_action='status' ;;
+      8) selected_action='client' ;;
+      9) selected_action='versions' ;;
+      0) info 'bye'; return 0 ;;
+      *) warn "invalid menu selection"; pause_menu; continue ;;
+    esac
+
+    if ! (
+      ACTION="$selected_action"
+      local WORK_DIR=''
+      trap cleanup EXIT
+      dispatch_action
+    ); then
+      warn "operation failed; returning to the main menu"
+    fi
+    case "$selected_action" in
+      warp|routing|proxy) ;;
+      *) pause_menu ;;
+    esac
+  done
+}
+
+main() {
+  parse_args "$@"
+  if (( NON_INTERACTIVE == 0 && ACTION_EXPLICIT == 0 )) && [[ -t 0 ]]; then
+    interactive_main_menu
+  else
+    dispatch_action
+  fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -31,11 +31,14 @@ assert_equal 'UseIPv6v4' "$(direct_strategy)" 'IPv6 direct preference'
 assert_equal 'ForceIPv6v4' "$(warp_strategy)" 'IPv6 WARP preference'
 assert_equal '[2001:db8::1]' "$(url_host '2001:db8::1')" 'IPv6 URI host formatting'
 assert_equal 'v26.7.28' "$(normalize_version '26.7.28' 'unused/repository')" 'version normalization'
+assert_equal 'proxy-tokyo-1' "$(normalize_proxy_tag 'Tokyo 1')" 'proxy tag normalization'
 
 validate_port 443 || fail 'valid port rejected'
 if validate_port 65536; then fail 'invalid port accepted'; fi
 validate_hostname 'www.lovelive-anime.jp' || fail 'valid SNI rejected'
 if validate_hostname 'https://example.com'; then fail 'URL accepted as SNI'; fi
 if (normalize_geosites 'google,bad"tag' >/dev/null 2>&1); then fail 'unsafe geosite accepted'; fi
+validate_outbound_tag 'proxy-tokyo-1' || fail 'valid imported proxy tag rejected'
+if validate_outbound_tag 'proxy-Bad_Tag'; then fail 'invalid imported proxy tag accepted'; fi
 
 printf 'All helper tests passed.\n'
