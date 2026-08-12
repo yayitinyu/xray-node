@@ -19,16 +19,11 @@ source "${ROOT_DIR}/xray-node.sh"
 mkdir -p "$WARP_DIR"
 cp "${ROOT_DIR}/tests/fixtures/wgcf-profile.conf" "${WARP_DIR}/wgcf-profile.conf"
 mkdir -p "$PROXY_DIR"
-normalize_proxy_json \
-  "${ROOT_DIR}/tests/fixtures/proxy-client-config.json" \
-  "${PROXY_DIR}/proxy-upstream.json" \
-  'proxy-upstream'
-jq -S . "${PROXY_DIR}/proxy-upstream.json" >"${TEST_TEMP_DIR}/proxy-actual.sorted.json"
-jq -S . "${ROOT_DIR}/tests/fixtures/proxy-upstream.json" >"${TEST_TEMP_DIR}/proxy-expected.sorted.json"
-cmp "${TEST_TEMP_DIR}/proxy-actual.sorted.json" "${TEST_TEMP_DIR}/proxy-expected.sorted.json"
+VLESS_URI='vless://16274933-9640-45c0-9931-738a88e36f74@23.129.140.173:23295?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.lovelive-anime.jp&fp=chrome&pbk=yo0dP1GT1EuLkTbGeRzRciMF4JLVREhbMqQuOfoEt3Q&sid=5611b3fe3410f657&type=tcp&headerType=none#DDPS%20VLESS'
+vless_uri_to_json "$VLESS_URI" "${PROXY_DIR}/proxy-upstream.json" 'proxy-upstream'
 printf '%s\n' \
-  'warp|geosite:google' \
-  'proxy-upstream|geosite:netflix' >"$ROUTES_FILE"
+  'warp|geosite:google,domain:example.com,ip:1.1.1.1/32' \
+  'proxy-upstream|geosite:netflix,domain:chatgpt.com,ip:2001:db8::/32' >"$ROUTES_FILE"
 
 PORT=443
 SNI='www.lovelive-anime.jp'
@@ -41,3 +36,11 @@ REGENERATE_IDENTITY=1
 
 generate_identity "$XRAY_TEST_BINARY"
 write_config "$OUTPUT_CONFIG"
+
+jq -e '
+  any(.routing.rules[];
+    .ruleTag == "managed-to-proxy-upstream"
+    and (.domain | index("geosite:netflix")) != null
+    and (.domain | index("domain:chatgpt.com")) != null
+    and (.ip | index("2001:db8::/32")) != null)
+' "$OUTPUT_CONFIG" >/dev/null

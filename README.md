@@ -5,15 +5,18 @@ VLESS + TCP + REALITY + Vision 节点。脚本支持：
 
 - 交互式配置或完整命令行参数；
 - 常驻交互式主菜单，执行操作后自动回到菜单，只有选择退出才结束；
-- WARP 出口、第三方代理出口与 `geosite:*` 分流规则分别管理；
-- 可导入 Xray 出站 JSON 或完整客户端配置，并把网站分流至导入的代理；
+- 一键安装中可直接注册并启用 WARP，后续也可单独开关；
+- 代理、出口、分流规则和匹配项均可按编号选择，并可用 `0` 随时返回；
+- 可直接导入 `vless://` TCP + REALITY 分享链接，也可向导添加 SOCKS5/HTTP 代理；
+- 分流同时支持 Geosite、域名、IPv4、IPv6 和 CIDR，匹配项可逐条增删；
 - IPv4 优先或 IPv6 优先（同时应用于直连和 WARP 出口）；
 - 默认使用 Linux 双栈通配地址监听，同一端口可接收 IPv4 和 IPv6 客户端；
 - 选择、查看和更新 Xray Core Release 版本；
 - 自动适配 UFW、firewalld 或 iptables 开放入站 TCP 端口；
 - 自定义 REALITY SNI，默认使用 `www.lovelive-anime.jp`；
 - 下载 Xray 和 wgcf 官方 Release，并在安装前校验 SHA-256；
-- 配置验证、原子替换和失败回滚。
+- 配置验证、原子替换和失败回滚；
+- 经明确确认后，一键停止服务并清除脚本托管的程序、配置、凭据和备份。
 
 ## 快速开始
 
@@ -33,7 +36,8 @@ chmod +x xray-node.sh
 sudo ./xray-node.sh
 ```
 
-直接执行会显示常驻交互菜单。核心节点、WARP、第三方代理和分流规则均有独立入口。
+直接执行会显示常驻交互菜单。一键安装会依次询问节点、WARP 和初始分流设置；
+已安装后可逐项修改某一个设置，无须重新填写整套配置。
 全自动安装示例：
 
 ```bash
@@ -43,7 +47,7 @@ sudo ./xray-node.sh install \
   --server-address 203.0.113.10 \
   --ip-preference 4 \
   --warp on \
-  --warp-geosite google,netflix \
+  --warp-route geosite:google,domain:example.com,ip:198.51.100.10 \
   --accept-warp-tos \
   --firewall auto \
   --xray-version latest \
@@ -52,39 +56,43 @@ sudo ./xray-node.sh install \
 
 首次启用 WARP 会注册一个 Cloudflare WARP 设备。交互模式会显示条款链接并询问；
 非交互模式必须显式传入 `--accept-warp-tos`。WARP 采用 Xray 内置的用户态
-WireGuard 出口，不会改写 VPS 的系统默认路由。启用后，再从“分流规则”菜单把需要的
-`geosite` 指向 `warp`。
+WireGuard 出口，不会改写 VPS 的系统默认路由。一键安装时可直接填写初始分流，之后
+仍可从“节点设置”开关 WARP，停用时保留账号和规则。
 
-## WARP、代理出口与分流
+## 第三方代理与分流
 
-菜单中的三部分相互独立：
+第三方代理菜单支持：
 
-1. “WARP 出口”只负责注册、启用或停用 WARP；停用时保留账号和分流规则。
-2. “第三方代理”负责导入、列出和删除代理出口。
-3. “分流规则”负责把一组 `geosite` 指向 `warp`、`block`、`direct` 或某个
-   `proxy-*` 出口。未命中的流量默认直连。
+- 粘贴 `vless://` TCP + REALITY 分享链接；链接片段会作为默认代理名称；
+- 通过向导添加 SOCKS5 或 HTTP 代理；
+- 按编号查看或删除代理，无须输入完整 `proxy-*` TAG。
 
-第三方代理导入支持以下输入：
+例如可直接导入：
 
-- 单个 Xray outbound JSON 对象；
-- 包含一个代理出站的 Xray 完整客户端配置；
-- 通过菜单向导填写 SOCKS5 或 HTTP 代理。
+```text
+vless://UUID@203.0.113.20:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.example.com&fp=chrome&pbk=PUBLIC_KEY&sid=SHORT_ID&type=tcp&headerType=none#Tokyo
+```
 
-可导入的 Xray 出站协议包括 VLESS、VMess、Trojan、Shadowsocks、SOCKS、HTTP、
-Hysteria 和 WireGuard。导入文件中应只有一个受支持的代理出站；常见完整配置里的
-`direct`、`block` 等基础出口会自动忽略。脚本会重写唯一 `tag`、拒绝依赖其他 tag
-的链式配置，并在启用前运行 Xray 配置验证。
+脚本只在本机解析链接，不会把节点凭据提交给在线转换服务。当前分享链接导入明确支持
+`type=tcp`、`security=reality`、`encryption=none` 和 `headerType=none`；其他传输或
+安全层会被拒绝。生成的出站会先合入候选配置并执行 Xray 校验，失败时不会启用。
+HTTP 和 SOCKS5 自身不加密，不应直接用于不可信公网。
 
-节点分享链接的非标准扩展较多，脚本不会把凭据提交给在线订阅转换服务。可先通过原客户端
-导出 Xray JSON，再从本菜单导入。HTTP 和 SOCKS5 自身不加密，不应直接用于不可信公网。
+分流菜单先按编号选择 `direct`、`block`、`warp` 或某个 `proxy-*` 出口，再选择匹配类型：
 
-每个出口对应一条可反复替换的 geosite 规则。例如导入名为 `tokyo` 的节点后，可在
-分流菜单中选择 `proxy-tokyo`，填写 `google,netflix`。若代理不可用，命中的流量会失败，
-不会静默回退到直连。
+- Geosite，例如 `openai`、`google`；
+- 域名，例如 `chatgpt.com`，同时匹配该域名及其子域名；
+- IP/CIDR，例如 `198.51.100.10`、`203.0.113.0/24` 或 `2001:db8::/32`。
+
+新增匹配项会合并到原规则，不会覆盖已有内容；删除时也可只删除其中一项，不必先复制
+旧规则再重新提交。若出口当前不可用，其规则会保留但不写入活动配置；未命中的流量默认直连。
 
 ## 常用操作
 
 ```bash
+# 交互模式按编号选择近期版本，输入 0 返回
+sudo ./xray-node.sh update
+
 # 只更新到最新稳定版
 sudo ./xray-node.sh update --xray-version latest
 
@@ -94,13 +102,13 @@ sudo ./xray-node.sh update --xray-version v26.7.28
 # 查看近期可选版本
 ./xray-node.sh versions
 
-# 修改 IP 优先级、端口或 SNI，默认保留原 UUID/REALITY 密钥
+# 进入逐项设置菜单；修改端口、SNI、IP 优先级或 WARP 时保留节点身份
 sudo ./xray-node.sh configure
 
 # 明确生成一套新身份；旧客户端链接将失效
 sudo ./xray-node.sh configure --regenerate-identity
 
-# 分别打开 WARP、分流和第三方代理管理菜单
+# 直接打开 WARP、分流和第三方代理管理菜单
 sudo ./xray-node.sh warp
 sudo ./xray-node.sh routing
 sudo ./xray-node.sh proxy
@@ -108,6 +116,12 @@ sudo ./xray-node.sh proxy
 # 查看状态或重新打印客户端链接
 sudo ./xray-node.sh status
 sudo ./xray-node.sh client
+
+# 一键卸载；交互模式需输入 UNINSTALL 确认
+sudo ./xray-node.sh uninstall
+
+# 自动化环境中的明确清理
+sudo ./xray-node.sh uninstall --yes --non-interactive
 ```
 
 `latest` 表示 GitHub 标记的最新稳定 Release；`versions` 也会列出近期预发布版本，
@@ -115,8 +129,9 @@ sudo ./xray-node.sh client
 拒绝低于 `v26.3.27` 的 Xray 客户端；如果连接被拒绝，应升级客户端核心，而不是在
 服务端随意放宽 REALITY 的最低版本保护。
 
-`--warp-geosite` 可写裸名称或完整名称，例如 `google,geosite:netflix`。
-脚本会规范化为 `geosite:google,geosite:netflix`，并拒绝可能破坏 JSON 的字符。
+`--warp-geosite` 保留兼容，裸名称仍按 Geosite 处理。新的 `--warp-route` 可混合写入
+`geosite:google,domain:example.com,ip:198.51.100.0/24`；不同类型必须带前缀，
+IPv6/CIDR 也会在写入前校验。
 
 ## 支持范围与安全说明
 
@@ -135,6 +150,8 @@ sudo ./xray-node.sh client
 - 导入的代理凭据保存在 `/etc/xray-node/proxies`，分流规则保存在
   `/etc/xray-node/routes.conf`，两者同样只允许 root 读取。
 - 每次覆盖现有安装前会在 `/etc/xray-node/backups` 留下快照。脚本不会自动删除旧快照。
+- 卸载会删除上述状态目录（包括凭据和快照）以及脚本管理的 Xray/wgcf 文件；为避免影响
+  同机其他服务，不会自动删除无法确认归属的防火墙规则或 `xray` 系统用户。
 
 完整参数可运行：
 

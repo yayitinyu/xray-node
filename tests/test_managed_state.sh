@@ -36,15 +36,23 @@ ensure_managed_state
 grep -qx 'warp|geosite:google,geosite:netflix' "$ROUTES_FILE" \
   || fail 'legacy WARP route was not migrated'
 
-set_route_record 'proxy-upstream' 'openai,geosite:github'
-grep -qx 'proxy-upstream|geosite:openai,geosite:github' "$ROUTES_FILE" \
-  || fail 'proxy route was not stored'
+set_route_record 'proxy-upstream' 'openai,domain:chatgpt.com,ip:198.51.100.0/24'
+grep -qx 'proxy-upstream|geosite:openai,domain:chatgpt.com,ip:198.51.100.0/24' "$ROUTES_FILE" \
+  || fail 'mixed proxy route was not stored'
+
+add_route_matchers 'proxy-upstream' 'domain:api.openai.com,ip:2001:db8::/32'
+grep -qx 'proxy-upstream|geosite:openai,domain:chatgpt.com,ip:198.51.100.0/24,domain:api.openai.com,ip:2001:db8::/32' "$ROUTES_FILE" \
+  || fail 'route matchers were not appended to the existing rule'
+
+remove_route_matcher 'proxy-upstream' 'domain:chatgpt.com'
+grep -qx 'proxy-upstream|geosite:openai,ip:198.51.100.0/24,domain:api.openai.com,ip:2001:db8::/32' "$ROUTES_FILE" \
+  || fail 'one route matcher was not removed independently'
 
 set_route_record 'proxy-upstream' 'netflix'
 [[ "$(grep -c '^proxy-upstream|' "$ROUTES_FILE")" == '1' ]] \
   || fail 'proxy route was duplicated instead of replaced'
 grep -qx 'proxy-upstream|geosite:netflix' "$ROUTES_FILE" \
-  || fail 'proxy route replacement has incorrect geosites'
+  || fail 'proxy route replacement has incorrect matchers'
 
 remove_route_record 'proxy-upstream'
 if grep -q '^proxy-upstream|' "$ROUTES_FILE"; then
