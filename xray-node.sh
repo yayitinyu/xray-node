@@ -24,7 +24,10 @@ ACTION="install"
 ACTION_EXPLICIT=0
 NON_INTERACTIVE=0
 ACCEPT_WARP_TOS=0
+CONFIRM_UNINSTALL=0
 REGENERATE_IDENTITY=0
+CONFIG_OPTION_EXPLICIT=0
+XRAY_VERSION_EXPLICIT=0
 XRAY_VERSION="latest"
 WGCF_VERSION="latest"
 PORT=""
@@ -67,18 +70,19 @@ trap cleanup EXIT
 usage() {
   cat <<'EOF'
 Usage:
-  xray-node.sh [install|configure|update|warp|routing|proxy|status|client|versions] [options]
+  xray-node.sh [install|configure|update|warp|routing|proxy|status|client|versions|uninstall] [options]
 
 Actions:
-  install       Install or upgrade Xray and write the node configuration.
-  configure     Rebuild the configuration while preserving the node identity.
+  install       Install or upgrade Xray, including optional WARP setup.
+  configure     Edit individual settings while preserving the node identity.
   update        Update only Xray Core and geodata.
   warp          Open the independent WARP outbound manager.
-  routing       Open the geosite routing-rule manager.
+  routing       Manage geosite, domain, and IP routing rules.
   proxy         Import or manage third-party proxy outbounds.
   status        Show the installed version and service status.
   client        Print the VLESS REALITY client URI.
   versions      List recent Xray Core release versions.
+  uninstall     Stop Xray and remove all files managed by this script.
 
 Options:
   --port PORT                 Inbound TCP port (default: 443).
@@ -88,12 +92,14 @@ Options:
   --warp on|off              Enable or disable the WARP outbound.
   --warp-geosite LIST        Comma/space separated geosite names routed to WARP.
                              Both "google" and "geosite:google" are accepted.
+  --warp-route LIST          Comma/space separated geosite/domain/IP matchers for WARP.
   --accept-warp-tos          Accept Cloudflare WARP Terms non-interactively.
   --xray-version VERSION     "latest" or a release tag such as v26.7.28.
   --wgcf-version VERSION     "latest" or a wgcf release tag.
   --firewall MODE            auto, ufw, firewalld, iptables, or none.
   --regenerate-identity      Generate a new UUID, REALITY key, and short ID.
   --non-interactive          Do not display configuration prompts.
+  --yes                      Confirm destructive non-interactive actions.
   -h, --help                 Show this help.
 
 Examples:
@@ -101,6 +107,7 @@ Examples:
   sudo bash xray-node.sh install --warp on --warp-geosite google,netflix \
     --accept-warp-tos --ip-preference 4 --non-interactive
   sudo bash xray-node.sh update --xray-version v26.7.28
+  sudo bash xray-node.sh uninstall --yes --non-interactive
 EOF
 }
 
@@ -111,7 +118,7 @@ need_value() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      install|configure|update|warp|routing|proxy|status|client|versions)
+      install|configure|update|warp|routing|proxy|status|client|versions|uninstall)
         (( ACTION_EXPLICIT == 0 )) || die "only one action may be specified"
         ACTION="$1"
         ACTION_EXPLICIT=1
@@ -119,32 +126,45 @@ parse_args() {
       --port)
         need_value "$@"
         PORT="$2"
+        CONFIG_OPTION_EXPLICIT=1
         shift
         ;;
       --sni)
         need_value "$@"
         SNI="$2"
+        CONFIG_OPTION_EXPLICIT=1
         shift
         ;;
       --server-address)
         need_value "$@"
         SERVER_ADDRESS="$2"
+        CONFIG_OPTION_EXPLICIT=1
         shift
         ;;
       --ip-preference)
         need_value "$@"
         IP_PREFERENCE="$2"
+        CONFIG_OPTION_EXPLICIT=1
         shift
         ;;
       --warp)
         need_value "$@"
         WARP_ENABLED="${2,,}"
+        CONFIG_OPTION_EXPLICIT=1
         shift
         ;;
       --warp-geosite)
         need_value "$@"
         WARP_GEOSITES="$2"
         WARP_GEOSITES_EXPLICIT=1
+        CONFIG_OPTION_EXPLICIT=1
+        shift
+        ;;
+      --warp-route)
+        need_value "$@"
+        WARP_GEOSITES="$2"
+        WARP_GEOSITES_EXPLICIT=1
+        CONFIG_OPTION_EXPLICIT=1
         shift
         ;;
       --accept-warp-tos)
@@ -153,6 +173,7 @@ parse_args() {
       --xray-version)
         need_value "$@"
         XRAY_VERSION="$2"
+        XRAY_VERSION_EXPLICIT=1
         shift
         ;;
       --wgcf-version)
@@ -163,13 +184,18 @@ parse_args() {
       --firewall)
         need_value "$@"
         FIREWALL_MODE="${2,,}"
+        CONFIG_OPTION_EXPLICIT=1
         shift
         ;;
       --regenerate-identity)
         REGENERATE_IDENTITY=1
+        CONFIG_OPTION_EXPLICIT=1
         ;;
       --non-interactive)
         NON_INTERACTIVE=1
+        ;;
+      --yes)
+        CONFIRM_UNINSTALL=1
         ;;
       -h|--help)
         usage
@@ -439,13 +465,97 @@ prompt_yes_no() {
   fi
 }
 
+prompt_value_or_return() {
+  local variable_name="$1"
+  local message="$2"
+  local default_value="$3"
+  local value
+  read -r -p "${message} [${default_value}]（0 返回）: " value || return 1
+  [[ "$value" != "0" ]] || return 1
+  printf -v "$variable_name" '%s' "${value:-$default_value}"
+}
+
+prompt_yes_no_or_return() {
+  local variable_name="$1"
+  local message="$2"
+  local default_value="$3"
+  local suffix='[y/N/0]'
+  [[ "$default_value" == "on" ]] && suffix='[Y/n/0]'
+  local value
+  while true; do
+    read -r -p "${message} ${suffix}: " value || return 1
+    value="${value,,}"
+    case "$value" in
+      0) return 1 ;;
+      '') printf -v "$variable_name" '%s' "$default_value"; return 0 ;;
+      y|yes) printf -v "$variable_name" '%s' 'on'; return 0 ;;
+      n|no) printf -v "$variable_name" '%s' 'off'; return 0 ;;
+      *) warn "请输入 y、n 或 0" ;;
+    esac
+  done
+}
+
+select_ip_preference() {
+  local variable_name="$1"
+  local current_value="$2"
+  local default_choice=1 choice
+  [[ "$current_value" == "6" ]] && default_choice=2
+  while true; do
+    cat <<'EOF'
+  1) IPv4 优先
+  2) IPv6 优先
+  0) 返回
+EOF
+    read -r -p "请选择 [${default_choice}]：" choice || return 1
+    case "${choice:-$default_choice}" in
+      1) printf -v "$variable_name" '%s' '4'; return 0 ;;
+      2) printf -v "$variable_name" '%s' '6'; return 0 ;;
+      0) return 1 ;;
+      *) warn "无效选项" ;;
+    esac
+  done
+}
+
+select_firewall_mode() {
+  local variable_name="$1"
+  local current_value="$2"
+  local -a values=(auto ufw firewalld iptables none)
+  local index default_choice=1 choice
+  for index in "${!values[@]}"; do
+    [[ "${values[$index]}" == "$current_value" ]] && default_choice=$((index + 1))
+  done
+  while true; do
+    cat <<'EOF'
+  1) 自动检测
+  2) UFW
+  3) firewalld
+  4) iptables
+  5) 不修改防火墙
+  0) 返回
+EOF
+    read -r -p "请选择 [${default_choice}]：" choice || return 1
+    case "${choice:-$default_choice}" in
+      1|2|3|4|5)
+        printf -v "$variable_name" '%s' "${values[$((10#$choice - 1))]}"
+        return 0
+        ;;
+      0) return 1 ;;
+      *) warn "无效选项" ;;
+    esac
+  done
+}
+
 apply_saved_defaults() {
+  local saved_warp_route=''
+  if [[ -f "$ROUTES_FILE" ]]; then
+    saved_warp_route="$(awk -F'|' '$1 == "warp" && NF == 2 {print $2; exit}' "$ROUTES_FILE")"
+  fi
   PORT="${PORT:-${SAVED_PORT:-$DEFAULT_PORT}}"
   SNI="${SNI:-${SAVED_SNI:-$DEFAULT_SNI}}"
   SERVER_ADDRESS="${SERVER_ADDRESS:-${SAVED_SERVER_ADDRESS:-}}"
   IP_PREFERENCE="${IP_PREFERENCE:-${SAVED_IP_PREFERENCE:-4}}"
   WARP_ENABLED="${WARP_ENABLED:-${SAVED_WARP_ENABLED:-off}}"
-  WARP_GEOSITES="${WARP_GEOSITES:-${SAVED_WARP_GEOSITES:-geosite:google}}"
+  WARP_GEOSITES="${WARP_GEOSITES:-${saved_warp_route:-${SAVED_WARP_GEOSITES:-geosite:google}}}"
   FIREWALL_MODE="${FIREWALL_MODE:-${SAVED_FIREWALL_MODE:-auto}}"
 }
 
@@ -454,16 +564,23 @@ apply_defaults_and_prompt() {
 
   (( NON_INTERACTIVE == 0 )) || return 0
   [[ -t 0 ]] || return 0
-  prompt_value PORT 'Inbound TCP port' "$PORT"
-  prompt_value SNI 'REALITY SNI domain' "$SNI"
-  prompt_value IP_PREFERENCE 'IP preference (4 or 6)' "$IP_PREFERENCE"
-  prompt_value FIREWALL_MODE 'Firewall mode (auto/ufw/firewalld/iptables/none)' "$FIREWALL_MODE"
-  prompt_value XRAY_VERSION 'Xray Core version (latest or vX.Y.Z)' "$XRAY_VERSION"
-  prompt_value SERVER_ADDRESS 'Public server IP/domain for client URI (empty = auto detect)' "$SERVER_ADDRESS"
+  printf '\n一键安装设置（每一步都可输入 0 返回）\n'
+  prompt_value_or_return PORT '入站 TCP 端口' "$PORT" || return 1
+  prompt_value_or_return SNI 'REALITY SNI 域名' "$SNI" || return 1
+  select_ip_preference IP_PREFERENCE "$IP_PREFERENCE" || return 1
+  select_firewall_mode FIREWALL_MODE "$FIREWALL_MODE" || return 1
+  prompt_yes_no_or_return WARP_ENABLED '同时安装并启用 WARP 出口？' "$WARP_ENABLED" || return 1
+  if [[ "$WARP_ENABLED" == "on" ]]; then
+    prompt_value_or_return WARP_GEOSITES \
+      'WARP 初始分流（geosite:、domain: 或 ip:，逗号分隔）' "$WARP_GEOSITES" || return 1
+    WARP_GEOSITES_EXPLICIT=1
+  fi
+  prompt_value_or_return XRAY_VERSION 'Xray Core 版本（latest 或 vX.Y.Z）' "$XRAY_VERSION" || return 1
+  prompt_value_or_return SERVER_ADDRESS '客户端链接使用的公网 IP/域名（留空自动检测）' "$SERVER_ADDRESS" || return 1
 }
 
 validate_port() {
-  [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+  [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
 }
 
 validate_hostname() {
@@ -482,8 +599,15 @@ validate_hostname() {
 
 validate_server_address() {
   local value="$1"
+  [[ "$value" == 'SERVER_IP' ]] && return 0
   [[ -n "$value" && "$value" != *'/'* && "$value" != *' '* && "$value" != *'['* && "$value" != *']'* ]]
-  [[ "$value" =~ ^[0-9A-Fa-f:.]+$ || "$value" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
+  if [[ "$value" == *:* ]]; then
+    validate_ipv6_address "$value"
+  elif [[ "$value" =~ ^[0-9.]+$ ]]; then
+    validate_ipv4_address "$value"
+  else
+    validate_hostname "$value"
+  fi
 }
 
 normalize_geosites() {
@@ -509,6 +633,158 @@ normalize_geosites() {
   printf '%s\n' "$result"
 }
 
+validate_ipv4_address() {
+  local address="$1"
+  local -a octets=()
+  local octet
+  IFS='.' read -r -a octets <<<"$address"
+  (( ${#octets[@]} == 4 )) || return 1
+  for octet in "${octets[@]}"; do
+    [[ "$octet" =~ ^[0-9]{1,3}$ ]] || return 1
+    (( 10#$octet <= 255 )) || return 1
+  done
+}
+
+validate_ipv6_address() {
+  local address="${1,,}"
+  [[ "$address" == *:* && "$address" =~ ^[0-9a-f:.]+$ ]] || return 1
+  [[ "$address" != *:::* ]] || return 1
+
+  local compressed=0 remainder="$address"
+  if [[ "$address" == *::* ]]; then
+    compressed=1
+    remainder="${address#*::}"
+    [[ "$remainder" != *::* ]] || return 1
+  fi
+
+  if [[ "$address" == *.* ]]; then
+    local ipv4_tail="${address##*:}"
+    validate_ipv4_address "$ipv4_tail" || return 1
+    address="${address%:*}:0:0"
+  fi
+
+  local -a groups=()
+  local group group_count=0
+  IFS=':' read -r -a groups <<<"$address"
+  for group in "${groups[@]}"; do
+    [[ -z "$group" ]] && continue
+    [[ "$group" =~ ^[0-9a-f]{1,4}$ ]] || return 1
+    ((group_count += 1))
+  done
+  if (( compressed == 1 )); then
+    (( group_count < 8 ))
+  else
+    (( group_count == 8 ))
+  fi
+}
+
+validate_ip_or_cidr() {
+  local value="$1"
+  local address="$value" prefix=''
+  if [[ "$value" == */* ]]; then
+    address="${value%/*}"
+    prefix="${value##*/}"
+    [[ "$prefix" =~ ^[0-9]{1,3}$ ]] || return 1
+  fi
+
+  if validate_ipv4_address "$address"; then
+    [[ -z "$prefix" ]] || (( 10#$prefix <= 32 ))
+  elif validate_ipv6_address "$address"; then
+    [[ -z "$prefix" ]] || (( 10#$prefix <= 128 ))
+  else
+    return 1
+  fi
+}
+
+validate_route_domain() {
+  validate_hostname "${1%.}"
+}
+
+normalize_route_matcher() {
+  local token="${1,,}"
+  token="${token#"${token%%[![:space:]]*}"}"
+  token="${token%"${token##*[![:space:]]}"}"
+  [[ -n "$token" ]] || return 1
+
+  local value
+  case "$token" in
+    geosite:*)
+      value="${token#geosite:}"
+      [[ "$value" =~ ^[a-z0-9][a-z0-9._@!-]*$ ]] || return 1
+      printf 'geosite:%s\n' "$value"
+      ;;
+    domain:*|full:*)
+      value="${token#*:}"
+      value="${value%.}"
+      validate_route_domain "$value" || return 1
+      printf '%s:%s\n' "${token%%:*}" "$value"
+      ;;
+    ip:*)
+      value="${token#ip:}"
+      validate_ip_or_cidr "$value" || return 1
+      printf 'ip:%s\n' "$value"
+      ;;
+    geoip:*)
+      value="${token#geoip:}"
+      [[ "$value" =~ ^[a-z0-9][a-z0-9._@!-]*$ ]] || return 1
+      printf 'geoip:%s\n' "$value"
+      ;;
+    *)
+      if validate_ip_or_cidr "$token"; then
+        printf 'ip:%s\n' "$token"
+      else
+        # Bare values remain geosite names for compatibility with --warp-geosite.
+        [[ "$token" =~ ^[a-z0-9][a-z0-9._@!-]*$ ]] || return 1
+        printf 'geosite:%s\n' "$token"
+      fi
+      ;;
+  esac
+}
+
+normalize_route_matchers() {
+  local raw="$1"
+  raw="${raw//$'\r'/ }"
+  raw="${raw//$'\n'/ }"
+  raw="${raw//,/ }"
+  local token normalized result=''
+  for token in $raw; do
+    normalized="$(normalize_route_matcher "$token")" \
+      || die "invalid routing matcher: $token"
+    case ",${result}," in
+      *",${normalized},"*) continue ;;
+    esac
+    result="${result:+${result},}${normalized}"
+  done
+  [[ -n "$result" ]] || die "at least one routing matcher is required"
+  printf '%s\n' "$result"
+}
+
+normalize_matchers_for_type() {
+  local matcher_type="$1"
+  local raw="$2"
+  raw="${raw//$'\r'/ }"
+  raw="${raw//$'\n'/ }"
+  raw="${raw//,/ }"
+  local token prefixed result=''
+  for token in $raw; do
+    case "$matcher_type" in
+      geosite) prefixed="${token#geosite:}"; prefixed="geosite:${prefixed}" ;;
+      domain)
+        prefixed="${token#domain:}"
+        prefixed="${prefixed#full:}"
+        prefixed="domain:${prefixed}"
+        ;;
+      ip)
+        prefixed="${token#ip:}"
+        prefixed="ip:${prefixed}"
+        ;;
+      *) die "unknown matcher type: $matcher_type" ;;
+    esac
+    result="${result:+${result},}${prefixed}"
+  done
+  normalize_route_matchers "$result"
+}
+
 validate_outbound_tag() {
   [[ "$1" =~ ^(direct|block|warp|proxy-[a-z0-9][a-z0-9-]{0,31})$ ]]
 }
@@ -529,22 +805,54 @@ ensure_managed_state() {
   chmod 0600 "$ROUTES_FILE"
 
   if (( WARP_GEOSITES_EXPLICIT == 1 )); then
-    set_route_record warp "$(normalize_geosites "$WARP_GEOSITES")"
+    set_route_record warp "$(normalize_route_matchers "$WARP_GEOSITES")"
   fi
 }
 
 set_route_record() {
   local outbound_tag="$1"
-  local geosites="$2"
+  local matchers="$2"
   validate_outbound_tag "$outbound_tag" || die "invalid route outbound tag: $outbound_tag"
-  geosites="$(normalize_geosites "$geosites")"
+  matchers="$(normalize_route_matchers "$matchers")"
   install -d -m 0700 "$STATE_DIR"
   [[ -f "$ROUTES_FILE" ]] || : >"$ROUTES_FILE"
   local temporary="${ROUTES_FILE}.new"
   awk -F'|' -v tag="$outbound_tag" '$1 != tag && NF == 2 {print $0}' "$ROUTES_FILE" >"$temporary"
-  printf '%s|%s\n' "$outbound_tag" "$geosites" >>"$temporary"
+  printf '%s|%s\n' "$outbound_tag" "$matchers" >>"$temporary"
   chmod 0600 "$temporary"
   mv -f "$temporary" "$ROUTES_FILE"
+}
+
+route_record_matchers() {
+  local outbound_tag="$1"
+  [[ -f "$ROUTES_FILE" ]] || return 1
+  awk -F'|' -v tag="$outbound_tag" '$1 == tag && NF == 2 {print $2; found=1; exit} END {exit !found}' "$ROUTES_FILE"
+}
+
+add_route_matchers() {
+  local outbound_tag="$1"
+  local additions existing=''
+  additions="$(normalize_route_matchers "$2")"
+  existing="$(route_record_matchers "$outbound_tag" 2>/dev/null || true)"
+  set_route_record "$outbound_tag" "${existing:+${existing},}${additions}"
+}
+
+remove_route_matcher() {
+  local outbound_tag="$1"
+  local removed="$2"
+  local existing token result=''
+  existing="$(route_record_matchers "$outbound_tag")" || return 1
+  removed="$(normalize_route_matcher "$removed")" || return 1
+  IFS=',' read -r -a tokens <<<"$existing"
+  for token in "${tokens[@]}"; do
+    [[ "$token" == "$removed" ]] && continue
+    result="${result:+${result},}${token}"
+  done
+  if [[ -n "$result" ]]; then
+    set_route_record "$outbound_tag" "$result"
+  else
+    remove_route_record "$outbound_tag"
+  fi
 }
 
 remove_route_record() {
@@ -568,6 +876,7 @@ outbound_available() {
 
 validate_settings() {
   validate_port "$PORT" || die "port must be an integer from 1 to 65535"
+  PORT="$((10#$PORT))"
   validate_hostname "$SNI" || die "SNI must be a valid DNS hostname (use punycode for IDNs)"
   [[ "$IP_PREFERENCE" == "4" || "$IP_PREFERENCE" == "6" ]] \
     || die "IP preference must be 4 or 6"
@@ -576,7 +885,7 @@ validate_settings() {
   [[ "$FIREWALL_MODE" =~ ^(auto|ufw|firewalld|iptables|none)$ ]] \
     || die "invalid firewall mode: $FIREWALL_MODE"
   if [[ "$WARP_ENABLED" == "on" ]]; then
-    WARP_GEOSITES="$(normalize_geosites "$WARP_GEOSITES")"
+    WARP_GEOSITES="$(normalize_route_matchers "$WARP_GEOSITES")"
   fi
   if [[ -n "$SERVER_ADDRESS" ]]; then
     validate_server_address "$SERVER_ADDRESS" || die "invalid server address: $SERVER_ADDRESS"
@@ -707,17 +1016,37 @@ profile_value() {
   ' "$profile"
 }
 
-json_geosite_array() {
-  local csv="$1"
-  local token first=1
-  IFS=',' read -r -a tokens <<<"$csv"
-  printf '['
+json_route_domain_array() {
+  local matchers="$1"
+  local token result='' first=1
+  IFS=',' read -r -a tokens <<<"$matchers"
   for token in "${tokens[@]}"; do
-    (( first == 1 )) || printf ','
-    printf '"%s"' "$token"
+    case "$token" in
+      geosite:*|domain:*|full:*)
+        (( first == 1 )) || result+=','
+        result+="\"${token}\""
+        first=0
+        ;;
+    esac
+  done
+  printf '[%s]' "$result"
+}
+
+json_route_ip_array() {
+  local matchers="$1"
+  local token value result='' first=1
+  IFS=',' read -r -a tokens <<<"$matchers"
+  for token in "${tokens[@]}"; do
+    case "$token" in
+      ip:*) value="${token#ip:}" ;;
+      geoip:*) value="$token" ;;
+      *) continue ;;
+    esac
+    (( first == 1 )) || result+=','
+    result+="\"${value}\""
     first=0
   done
-  printf ']'
+  printf '[%s]' "$result"
 }
 
 json_warp_outbound() {
@@ -787,23 +1116,24 @@ json_imported_outbounds() {
 
 json_managed_route_rules() {
   [[ -f "$ROUTES_FILE" ]] || return 0
-  local outbound_tag geosites
-  while IFS='|' read -r outbound_tag geosites; do
-    [[ -n "$outbound_tag" && -n "$geosites" ]] || continue
+  local outbound_tag matchers domains ips
+  while IFS='|' read -r outbound_tag matchers; do
+    [[ -n "$outbound_tag" && -n "$matchers" ]] || continue
     validate_outbound_tag "$outbound_tag" || die "invalid outbound tag in routes file: $outbound_tag"
-    normalize_geosites "$geosites" >/dev/null
+    matchers="$(normalize_route_matchers "$matchers")"
     if ! outbound_available "$outbound_tag"; then
       warn "route for unavailable outbound '${outbound_tag}' is inactive"
       continue
     fi
-    cat <<EOF
-      {
-        "type": "field",
-        "domain": $(json_geosite_array "$geosites"),
-        "outboundTag": "${outbound_tag}",
-        "ruleTag": "geosite-to-${outbound_tag}"
-      },
-EOF
+    domains="$(json_route_domain_array "$matchers")"
+    ips="$(json_route_ip_array "$matchers")"
+    jq -cn --arg outbound "$outbound_tag" --arg rule_tag "managed-to-${outbound_tag}" \
+      --argjson domains "$domains" --argjson ips "$ips" '
+        {type: "field", outboundTag: $outbound, ruleTag: $rule_tag}
+        + (if ($domains | length) > 0 then {domain: $domains} else {} end)
+        + (if ($ips | length) > 0 then {ip: $ips} else {} end)
+      '
+    printf ',\n'
   done <"$ROUTES_FILE"
 }
 
@@ -1166,29 +1496,35 @@ pause_menu() {
 }
 
 list_proxy_outbounds() {
-  printf '%-28s %-14s %s\n' 'TAG' 'PROTOCOL' 'SERVER'
-  [[ -d "$PROXY_DIR" ]] || return 0
-  local proxy_file tag protocol server
+  printf '%-5s %-28s %-14s %s\n' '编号' 'TAG' '协议' '服务器'
+  [[ -d "$PROXY_DIR" ]] || { printf '%s\n' '(暂无第三方代理)'; return 0; }
+  local proxy_file tag protocol server index=0
   local files=()
   shopt -s nullglob
   files=("${PROXY_DIR}"/proxy-*.json)
   shopt -u nullglob
   for proxy_file in "${files[@]}"; do
+    ((index += 1))
     tag="$(basename "$proxy_file" .json)"
     protocol="$(jq -r '.protocol // "?"' "$proxy_file")"
-    server="$(jq -r '.settings.address // .settings.peers[0].endpoint // "-"' "$proxy_file")"
-    printf '%-28s %-14s %s\n' "$tag" "$protocol" "$server"
+    server="$(jq -r '.settings.address // .settings.vnext[0].address // .settings.peers[0].endpoint // "-"' "$proxy_file")"
+    printf '%-5s %-28s %-14s %s\n' "${index})" "$tag" "$protocol" "$server"
   done
+  (( index > 0 )) || printf '%s\n' '(暂无第三方代理)'
 }
 
 list_available_outbounds() {
-  printf '  %-28s %s\n' direct 'Direct connection (default when no rule matches)'
-  printf '  %-28s %s\n' block 'Block matching domains'
+  local index=1
+  printf '  %-5s %-28s %s\n' "${index})" direct '直连（默认出口）'
+  ((index += 1))
+  printf '  %-5s %-28s %s\n' "${index})" block '阻止匹配流量'
+  ((index += 1))
   if [[ "$WARP_ENABLED" == "on" ]]; then
-    printf '  %-28s %s\n' warp 'Cloudflare WARP'
+    printf '  %-5s %-28s %s\n' "${index})" warp 'Cloudflare WARP'
   else
-    printf '  %-28s %s\n' warp 'Cloudflare WARP (currently disabled)'
+    printf '  %-5s %-28s %s\n' "${index})" warp 'Cloudflare WARP（当前停用）'
   fi
+  ((index += 1))
   local proxy_file tag protocol
   local files=()
   shopt -s nullglob
@@ -1197,27 +1533,167 @@ list_available_outbounds() {
   for proxy_file in "${files[@]}"; do
     tag="$(basename "$proxy_file" .json)"
     protocol="$(jq -r '.protocol // "?"' "$proxy_file")"
-    printf '  %-28s Imported %s proxy\n' "$tag" "$protocol"
+    printf '  %-5s %-28s 第三方 %s 代理\n' "${index})" "$tag" "$protocol"
+    ((index += 1))
   done
 }
 
+select_outbound_tag() {
+  local variable_name="$1"
+  local -a tags=(direct block warp)
+  local proxy_file candidate_tag choice
+  local files=()
+  shopt -s nullglob
+  files=("${PROXY_DIR}"/proxy-*.json)
+  shopt -u nullglob
+  for proxy_file in "${files[@]}"; do
+    candidate_tag="$(basename "$proxy_file" .json)"
+    validate_outbound_tag "$candidate_tag" && tags+=("$candidate_tag")
+  done
+
+  while true; do
+    list_available_outbounds
+    printf '  0)    返回\n'
+    read -r -p '请选择出口编号：' choice || return 1
+    [[ "$choice" != "0" ]] || return 1
+    if [[ "$choice" =~ ^[0-9]+$ ]] \
+      && (( 10#$choice >= 1 && 10#$choice <= ${#tags[@]} )); then
+      printf -v "$variable_name" '%s' "${tags[$((10#$choice - 1))]}"
+      return 0
+    fi
+    warn "无效选项"
+  done
+}
+
+select_proxy_tag() {
+  local variable_name="$1"
+  local proxy_file candidate_tag choice
+  local -a tags=() files=()
+  shopt -s nullglob
+  files=("${PROXY_DIR}"/proxy-*.json)
+  shopt -u nullglob
+  for proxy_file in "${files[@]}"; do
+    candidate_tag="$(basename "$proxy_file" .json)"
+    validate_outbound_tag "$candidate_tag" && tags+=("$candidate_tag")
+  done
+  (( ${#tags[@]} > 0 )) || { warn "暂无可选择的第三方代理"; return 1; }
+
+  while true; do
+    list_proxy_outbounds
+    printf '0) 返回\n'
+    read -r -p '请选择代理编号：' choice || return 1
+    [[ "$choice" != "0" ]] || return 1
+    if [[ "$choice" =~ ^[0-9]+$ ]] \
+      && (( 10#$choice >= 1 && 10#$choice <= ${#tags[@]} )); then
+      printf -v "$variable_name" '%s' "${tags[$((10#$choice - 1))]}"
+      return 0
+    fi
+    warn "无效选项"
+  done
+}
+
+route_matcher_label() {
+  case "$1" in
+    geosite:*) printf 'Geosite：%s\n' "${1#geosite:}" ;;
+    domain:*) printf '域名（含子域名）：%s\n' "${1#domain:}" ;;
+    full:*) printf '精确域名：%s\n' "${1#full:}" ;;
+    ip:*) printf 'IP/CIDR：%s\n' "${1#ip:}" ;;
+    geoip:*) printf 'GeoIP：%s\n' "${1#geoip:}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
 list_route_records() {
-  printf '%-28s %s\n' 'OUTBOUND' 'GEOSITES'
+  printf '%-5s %-28s %s\n' '编号' '出口' '状态 / 匹配项'
   if [[ ! -s "$ROUTES_FILE" ]]; then
-    printf '%s\n' '(No custom geosite routes; unmatched traffic uses direct.)'
+    printf '%s\n' '(暂无自定义分流；未匹配流量使用 direct)'
     return 0
   fi
-  local outbound_tag geosites state
-  while IFS='|' read -r outbound_tag geosites; do
-    [[ -n "$outbound_tag" && -n "$geosites" ]] || continue
-    state='active'
-    outbound_available "$outbound_tag" || state='inactive'
-    printf '%-28s %s [%s]\n' "$outbound_tag" "$geosites" "$state"
+  local outbound_tag matchers state token index=0 matcher_index
+  while IFS='|' read -r outbound_tag matchers; do
+    [[ -n "$outbound_tag" && -n "$matchers" ]] || continue
+    ((index += 1))
+    state='启用'
+    outbound_available "$outbound_tag" || state='停用'
+    printf '%-5s %-28s [%s]\n' "${index})" "$outbound_tag" "$state"
+    matcher_index=0
+    IFS=',' read -r -a tokens <<<"$matchers"
+    for token in "${tokens[@]}"; do
+      ((matcher_index += 1))
+      printf '      %s. %s\n' "$matcher_index" "$(route_matcher_label "$token")"
+    done
   done <"$ROUTES_FILE"
 }
 
+select_route_outbound() {
+  local variable_name="$1"
+  local outbound_tag matchers choice
+  local -a tags=()
+  while IFS='|' read -r outbound_tag matchers; do
+    [[ -n "$outbound_tag" && -n "$matchers" ]] && tags+=("$outbound_tag")
+  done <"$ROUTES_FILE"
+  (( ${#tags[@]} > 0 )) || { warn "暂无可编辑的分流规则"; return 1; }
+  while true; do
+    list_route_records
+    printf '0) 返回\n'
+    read -r -p '请选择规则编号：' choice || return 1
+    [[ "$choice" != "0" ]] || return 1
+    if [[ "$choice" =~ ^[0-9]+$ ]] \
+      && (( 10#$choice >= 1 && 10#$choice <= ${#tags[@]} )); then
+      printf -v "$variable_name" '%s' "${tags[$((10#$choice - 1))]}"
+      return 0
+    fi
+    warn "无效选项"
+  done
+}
+
+select_route_matcher() {
+  local variable_name="$1"
+  local outbound_tag="$2"
+  local matchers choice index
+  matchers="$(route_record_matchers "$outbound_tag")" || return 1
+  local -a matcher_values=()
+  IFS=',' read -r -a matcher_values <<<"$matchers"
+  while true; do
+    printf '\n%s 的匹配项\n' "$outbound_tag"
+    for index in "${!matcher_values[@]}"; do
+      printf '  %s) %s\n' "$((index + 1))" "$(route_matcher_label "${matcher_values[$index]}")"
+    done
+    printf '  0) 返回\n'
+    read -r -p '请选择要删除的匹配项：' choice || return 1
+    [[ "$choice" != "0" ]] || return 1
+    if [[ "$choice" =~ ^[0-9]+$ ]] \
+      && (( 10#$choice >= 1 && 10#$choice <= ${#matcher_values[@]} )); then
+      printf -v "$variable_name" '%s' "${matcher_values[$((10#$choice - 1))]}"
+      return 0
+    fi
+    warn "无效选项"
+  done
+}
+
+select_matcher_type() {
+  local variable_name="$1"
+  local choice
+  while true; do
+    cat <<'EOF'
+  1) Geosite
+  2) 域名（同时匹配子域名）
+  3) IP 或 CIDR
+  0) 返回
+EOF
+    read -r -p '请选择匹配类型：' choice || return 1
+    case "$choice" in
+      1) printf -v "$variable_name" '%s' geosite; return 0 ;;
+      2) printf -v "$variable_name" '%s' domain; return 0 ;;
+      3) printf -v "$variable_name" '%s' ip; return 0 ;;
+      0) return 1 ;;
+      *) warn "无效选项" ;;
+    esac
+  done
+}
+
 run_warp_manager() {
-  prepare_manager_context
+  [[ "${1:-}" == 'prepared' ]] || prepare_manager_context
   if (( NON_INTERACTIVE == 1 )) || [[ ! -t 0 ]]; then
     [[ "$WARP_ENABLED" == "on" || "$WARP_ENABLED" == "off" ]] \
       || die "the warp action requires --warp on or --warp off in non-interactive mode"
@@ -1231,7 +1707,7 @@ run_warp_manager() {
   1) 启用 WARP 出口
   2) 停用 WARP 出口（保留凭据和分流规则）
   3) 查看 WARP 配置状态
-  0) 返回主菜单
+  0) 返回上一级
 EOF
     local choice
     read -r -p '请选择：' choice
@@ -1239,7 +1715,7 @@ EOF
       1)
         WARP_ENABLED='on'
         if apply_manager_change; then
-          info "WARP is enabled; add geosite rules from the routing manager"
+          info "WARP 已启用；可在分流规则中添加 Geosite、域名或 IP"
         else
           load_state
           WARP_ENABLED="${SAVED_WARP_ENABLED:-off}"
@@ -1272,40 +1748,54 @@ run_routing_manager() {
   prepare_manager_context
   [[ -t 0 && $NON_INTERACTIVE -eq 0 ]] || die "routing management requires an interactive terminal"
   while true; do
-    printf '\nGeosite 分流管理\n'
+    printf '\n分流规则管理\n'
     cat <<'EOF'
   1) 查看分流规则
-  2) 为一个出口新增或替换规则
-  3) 删除分流规则
-  4) 查看可用出口
+  2) 向出口添加匹配项
+  3) 删除一个匹配项
+  4) 删除某出口的全部分流
+  5) 查看可用出口
   0) 返回主菜单
 EOF
-    local choice outbound_tag geosites backup
+    local choice outbound_tag matcher_type raw_matchers matchers selected_matcher backup
     read -r -p '请选择：' choice
     case "$choice" in
       1) list_route_records; pause_menu ;;
       2)
-        list_available_outbounds
-        read -r -p 'Outbound tag: ' outbound_tag
-        validate_outbound_tag "$outbound_tag" || { warn "invalid outbound tag"; pause_menu; continue; }
-        outbound_available "$outbound_tag" || { warn "enable or import this outbound first"; pause_menu; continue; }
-        read -r -p 'Geosite names (comma separated): ' geosites
-        geosites="$(normalize_geosites "$geosites")"
+        select_outbound_tag outbound_tag || continue
+        select_matcher_type matcher_type || continue
+        read -r -p '请输入一个或多个值（逗号分隔，0 返回）：' raw_matchers || continue
+        [[ "$raw_matchers" != '0' ]] || continue
+        if ! matchers="$(normalize_matchers_for_type "$matcher_type" "$raw_matchers")"; then
+          warn "匹配项格式无效，未修改分流规则"
+          pause_menu
+          continue
+        fi
         make_work_dir
         backup="${WORK_DIR}/routes.conf.backup"
         cp -a "$ROUTES_FILE" "$backup"
-        set_route_record "$outbound_tag" "$geosites"
+        add_route_matchers "$outbound_tag" "$matchers"
         if ! apply_manager_change; then
           cp -a "$backup" "$ROUTES_FILE"
         fi
         pause_menu
         ;;
       3)
-        list_route_records
-        read -r -p 'Outbound tag to remove: ' outbound_tag
-        validate_outbound_tag "$outbound_tag" || { warn "invalid outbound tag"; pause_menu; continue; }
-        prompt_yes_no ROUTE_DELETE_CONFIRM "Delete the route for ${outbound_tag}?" off
-        [[ "$ROUTE_DELETE_CONFIRM" == "on" ]] || { info "cancelled"; pause_menu; continue; }
+        select_route_outbound outbound_tag || continue
+        select_route_matcher selected_matcher "$outbound_tag" || continue
+        make_work_dir
+        backup="${WORK_DIR}/routes.conf.backup"
+        cp -a "$ROUTES_FILE" "$backup"
+        remove_route_matcher "$outbound_tag" "$selected_matcher"
+        if ! apply_manager_change; then
+          cp -a "$backup" "$ROUTES_FILE"
+        fi
+        pause_menu
+        ;;
+      4)
+        select_route_outbound outbound_tag || continue
+        prompt_yes_no ROUTE_DELETE_CONFIRM "删除 ${outbound_tag} 的全部分流？" off
+        [[ "$ROUTE_DELETE_CONFIRM" == "on" ]] || { info "已取消"; continue; }
         make_work_dir
         backup="${WORK_DIR}/routes.conf.backup"
         cp -a "$ROUTES_FILE" "$backup"
@@ -1315,7 +1805,7 @@ EOF
         fi
         pause_menu
         ;;
-      4) list_available_outbounds; pause_menu ;;
+      5) list_available_outbounds; pause_menu ;;
       0) return ;;
       *) warn "invalid menu selection"; pause_menu ;;
     esac
@@ -1325,75 +1815,318 @@ EOF
 normalize_proxy_tag() {
   local name="${1,,}"
   name="$(sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-+/-/g' <<<"$name")"
-  [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "proxy name must produce 1-32 lowercase letters, numbers, or hyphens"
+  [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] \
+    || { warn "代理名称转换后须为 1-32 位小写字母、数字或连字符"; return 1; }
   printf 'proxy-%s\n' "$name"
+}
+
+reload_manager_settings() {
+  PORT=''
+  SNI=''
+  SERVER_ADDRESS=''
+  IP_PREFERENCE=''
+  WARP_ENABLED=''
+  WARP_GEOSITES=''
+  FIREWALL_MODE=''
+  load_state
+  apply_saved_defaults
+}
+
+apply_edited_setting() {
+  if apply_manager_change; then
+    return 0
+  fi
+  reload_manager_settings
+  return 1
+}
+
+run_settings_manager() {
+  prepare_manager_context
+  while true; do
+    printf '\n节点设置\n'
+    printf '  入站端口：%s/tcp\n' "$PORT"
+    printf '  REALITY SNI：%s\n' "$SNI"
+    printf '  客户端地址：%s\n' "${SERVER_ADDRESS:-自动检测}"
+    printf '  IP 优先级：IPv%s\n' "$IP_PREFERENCE"
+    printf '  防火墙：%s\n' "$FIREWALL_MODE"
+    printf '  WARP：%s\n' "$WARP_ENABLED"
+    cat <<'EOF'
+
+  1) 修改入站端口
+  2) 修改 REALITY SNI
+  3) 修改客户端公网地址
+  4) 修改 IP 优先级
+  5) 修改防火墙模式
+  6) 管理 WARP
+  7) 重新生成 UUID 和 REALITY 密钥
+  0) 返回主菜单
+EOF
+    local choice value previous
+    read -r -p '请选择：' choice
+    case "$choice" in
+      1)
+        previous="$PORT"
+        prompt_value_or_return value '新的入站 TCP 端口' "$PORT" || continue
+        validate_port "$value" || { warn "端口须为 1-65535 的整数"; pause_menu; continue; }
+        value="$((10#$value))"
+        PORT="$value"
+        if apply_edited_setting; then
+          if ! (open_firewall_port); then
+            warn "端口已修改，但自动放行防火墙失败，请手动放行 TCP ${PORT}"
+          fi
+        else
+          PORT="$previous"
+        fi
+        pause_menu
+        ;;
+      2)
+        previous="$SNI"
+        prompt_value_or_return value '新的 REALITY SNI 域名' "$SNI" || continue
+        validate_hostname "$value" || { warn "SNI 必须是有效 DNS 域名"; pause_menu; continue; }
+        SNI="$value"
+        check_reality_target "$XRAY_BIN"
+        apply_edited_setting || SNI="$previous"
+        pause_menu
+        ;;
+      3)
+        previous="$SERVER_ADDRESS"
+        prompt_value_or_return value '客户端链接使用的公网 IP/域名' "$SERVER_ADDRESS" || continue
+        validate_server_address "$value" || { warn "公网 IP/域名无效"; pause_menu; continue; }
+        SERVER_ADDRESS="$value"
+        apply_edited_setting || SERVER_ADDRESS="$previous"
+        pause_menu
+        ;;
+      4)
+        previous="$IP_PREFERENCE"
+        select_ip_preference value "$IP_PREFERENCE" || continue
+        IP_PREFERENCE="$value"
+        apply_edited_setting || IP_PREFERENCE="$previous"
+        pause_menu
+        ;;
+      5)
+        previous="$FIREWALL_MODE"
+        select_firewall_mode value "$FIREWALL_MODE" || continue
+        FIREWALL_MODE="$value"
+        if apply_edited_setting; then
+          if ! (open_firewall_port); then
+            warn "防火墙自动配置失败，请手动检查 TCP ${PORT}"
+          fi
+        else
+          FIREWALL_MODE="$previous"
+        fi
+        pause_menu
+        ;;
+      6)
+        run_warp_manager prepared
+        reload_manager_settings
+        ;;
+      7)
+        warn "重新生成后，所有旧客户端链接都会失效"
+        prompt_yes_no IDENTITY_CONFIRM '确认重新生成节点身份？' off
+        [[ "$IDENTITY_CONFIRM" == 'on' ]] || { info "已取消"; continue; }
+        REGENERATE_IDENTITY=1
+        generate_identity "$XRAY_BIN"
+        if apply_edited_setting; then
+          REGENERATE_IDENTITY=0
+          printf '\n新的客户端链接：\n'
+          client_uri
+        else
+          REGENERATE_IDENTITY=0
+        fi
+        pause_menu
+        ;;
+      0) return ;;
+      *) warn "无效选项"; pause_menu ;;
+    esac
+  done
 }
 
 install_proxy_candidate() {
   local candidate="$1"
   local tag="$2"
   local target="${PROXY_DIR}/${tag}.json"
-  [[ ! -e "$target" ]] || die "proxy '${tag}' already exists; delete it before importing a replacement"
+  [[ ! -e "$target" ]] \
+    || { warn "代理 '${tag}' 已存在；请先删除或换一个名称"; return 1; }
   chmod 0600 "$candidate"
   mv "$candidate" "$target"
   if ! apply_manager_change; then
     rm -f -- "$target"
     return 1
   fi
-  info "Imported proxy outbound: $tag"
+  info "已添加第三方代理：$tag"
 }
 
-normalize_proxy_json() {
-  local source_file="$1"
+url_decode() {
+  local encoded="$1"
+  local decoded='' character hex byte index
+  for ((index = 0; index < ${#encoded}; index++)); do
+    character="${encoded:index:1}"
+    if [[ "$character" == '%' ]]; then
+      (( index + 2 < ${#encoded} )) || return 1
+      hex="${encoded:index+1:2}"
+      [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ && "$hex" != '00' ]] || return 1
+      printf -v byte '%b' "\\x${hex}"
+      decoded+="$byte"
+      ((index += 2))
+    else
+      decoded+="$character"
+    fi
+  done
+  [[ "$decoded" != *$'\r'* && "$decoded" != *$'\n'* ]] || return 1
+  printf '%s\n' "$decoded"
+}
+
+vless_uri_default_name() {
+  local uri="$1"
+  local fragment='vless'
+  if [[ "$uri" == *'#'* && -n "${uri#*#}" ]]; then
+    fragment="$(url_decode "${uri#*#}")" || fragment='vless'
+  fi
+  if ! normalize_proxy_tag "$fragment" >/dev/null 2>&1; then
+    fragment='vless'
+  fi
+  printf '%s\n' "$fragment"
+}
+
+vless_uri_to_json() {
+  local uri="$1"
   local candidate="$2"
   local tag="$3"
-  jq -ce --arg tag "$tag" '
-    def supported($protocol):
-      ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "wireguard"]
-      | index($protocol) != null;
-    def candidates:
-      if type == "object" and has("outbounds") then .outbounds
-      elif type == "array" then .
-      elif type == "object" and has("protocol") then [.]
-      else error("expected an outbound object, an outbound array, or a full Xray config") end;
-    [candidates[] | select(supported(.protocol))]
-    | if length != 1 then error("the source must contain exactly one supported proxy outbound") else .[0] end
-    | if (.proxySettings? != null) or (.streamSettings.sockopt.dialerProxy? != null)
-      then error("outbound references to other tags are not supported") else . end
-    | .tag = $tag
-  ' "$source_file" >"$candidate"
-}
+  [[ "$uri" == vless://* ]] || { warn "仅支持 vless:// 分享链接"; return 1; }
+  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] \
+    || { warn "VLESS 链接不能包含换行"; return 1; }
 
-import_proxy_json() {
-  local source name tag source_file candidate
-  read -r -p 'Local JSON path or HTTPS URL: ' source
-  prompt_value name 'Proxy name (letters/numbers/hyphens)' 'upstream'
-  tag="$(normalize_proxy_tag "$name")"
-  make_work_dir
-  source_file="${WORK_DIR}/proxy-source.json"
-  candidate="${WORK_DIR}/${tag}.json"
-  if [[ "$source" == https://* ]]; then
-    curl_download "$source" "$source_file"
-  elif [[ -f "$source" ]]; then
-    cp "$source" "$source_file"
+  local remainder="${uri#vless://}"
+  remainder="${remainder%%#*}"
+  [[ "$remainder" == *'?'* ]] || { warn "VLESS 链接缺少参数"; return 1; }
+  local authority="${remainder%%\?*}"
+  local query="${remainder#*\?}"
+  authority="${authority%/}"
+  [[ "$authority" == *@* && "${authority#*@}" != *@* ]] \
+    || { warn "VLESS 链接的用户或服务器格式无效"; return 1; }
+
+  local user_raw="${authority%%@*}"
+  local host_port="${authority#*@}"
+  local user_id host port suffix
+  user_id="$(url_decode "$user_raw")" || { warn "VLESS 用户 ID 编码无效"; return 1; }
+  if [[ "$host_port" == \[* ]]; then
+    [[ "$host_port" == *']:'* ]] || { warn "IPv6 服务器必须使用 [地址]:端口"; return 1; }
+    host="${host_port#\[}"
+    host="${host%%\]*}"
+    suffix="${host_port#*\]}"
+    port="${suffix#:}"
   else
-    die "proxy JSON source was not found"
+    [[ "$host_port" == *:* ]] || { warn "VLESS 链接缺少服务器端口"; return 1; }
+    host="${host_port%:*}"
+    port="${host_port##*:}"
+    [[ "$host" != *:* ]] || { warn "IPv6 服务器地址必须放在方括号中"; return 1; }
   fi
 
-  normalize_proxy_json "$source_file" "$candidate" "$tag"
+  [[ "$user_id" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] \
+    || { warn "VLESS 用户 ID 必须是 UUID"; return 1; }
+  validate_server_address "$host" || { warn "VLESS 服务器地址无效"; return 1; }
+  validate_port "$port" || { warn "VLESS 服务器端口无效"; return 1; }
+  port="$((10#$port))"
+
+  local pair raw_key raw_value key value
+  local -a pairs=()
+  local -A parameters=()
+  IFS='&' read -r -a pairs <<<"$query"
+  for pair in "${pairs[@]}"; do
+    [[ "$pair" == *=* ]] || { warn "VLESS 参数格式无效"; return 1; }
+    raw_key="${pair%%=*}"
+    raw_value="${pair#*=}"
+    key="$(url_decode "$raw_key")" || { warn "VLESS 参数名称编码无效"; return 1; }
+    value="$(url_decode "$raw_value")" || { warn "VLESS 参数值编码无效"; return 1; }
+    key="${key,,}"
+    [[ -z "${parameters[$key]+present}" ]] \
+      || { warn "VLESS 参数重复：$key"; return 1; }
+    parameters[$key]="$value"
+  done
+
+  local encryption="${parameters[encryption]:-none}"
+  local flow="${parameters[flow]:-}"
+  local security="${parameters[security]:-none}"
+  local network="${parameters[type]:-tcp}"
+  local header_type="${parameters[headertype]:-none}"
+  local server_name="${parameters[sni]:-}"
+  local fingerprint="${parameters[fp]:-chrome}"
+  local public_key="${parameters[pbk]:-}"
+  local short_id="${parameters[sid]:-}"
+  local spider_x="${parameters[spx]:-/}"
+  local spider_path
+
+  [[ "${encryption,,}" == 'none' ]] || { warn "仅支持 encryption=none 的 VLESS 节点"; return 1; }
+  [[ -z "$flow" || "$flow" == 'xtls-rprx-vision' ]] \
+    || { warn "不支持的 VLESS flow：$flow"; return 1; }
+  [[ "${security,,}" == 'reality' ]] || { warn "仅支持 security=reality 的 VLESS 链接"; return 1; }
+  [[ "${network,,}" == 'tcp' && "${header_type,,}" == 'none' ]] \
+    || { warn "当前仅支持 type=tcp、headerType=none 的 VLESS REALITY 节点"; return 1; }
+  validate_hostname "$server_name" || { warn "VLESS REALITY SNI 无效"; return 1; }
+  [[ "$fingerprint" =~ ^[A-Za-z0-9._-]+$ ]] || { warn "VLESS 指纹参数无效"; return 1; }
+  [[ "$public_key" =~ ^[A-Za-z0-9_-]{43}$ ]] || { warn "VLESS REALITY 公钥无效"; return 1; }
+  [[ "$short_id" =~ ^([0-9A-Fa-f]{2}){0,8}$ ]] || { warn "VLESS REALITY short ID 无效"; return 1; }
+  [[ "$spider_x" == /* && ${#spider_x} -le 2048 ]] || { warn "VLESS REALITY spiderX 无效"; return 1; }
+  spider_path="${spider_x#/}"
+
+  jq -n -c --arg tag "$tag" --arg address "$host" --argjson port "$port" \
+    --arg id "$user_id" --arg flow "$flow" --arg server_name "$server_name" \
+    --arg fingerprint "${fingerprint,,}" --arg public_key "$public_key" \
+    --arg short_id "${short_id,,}" --arg spider_path "$spider_path" '
+      {
+        tag: $tag,
+        protocol: "vless",
+        settings: {
+          vnext: [{
+            address: $address,
+            port: $port,
+            users: [({id: $id, encryption: "none"}
+              + if $flow == "" then {} else {flow: $flow} end)]
+          }]
+        },
+        streamSettings: {
+          network: "tcp",
+          security: "reality",
+          realitySettings: {
+            fingerprint: $fingerprint,
+            serverName: $server_name,
+            publicKey: $public_key,
+            shortId: $short_id,
+            spiderX: ("/" + $spider_path)
+          },
+          tcpSettings: {header: {type: "none"}}
+        }
+      }
+    ' >"$candidate"
+}
+
+import_vless_uri() {
+  local uri default_name name tag candidate
+  read -r -p '请粘贴 vless:// 链接（0 返回）：' uri || return 1
+  [[ "$uri" != '0' ]] || return 0
+  default_name="$(vless_uri_default_name "$uri")"
+  prompt_value_or_return name '代理名称' "$default_name" || return 0
+  tag="$(normalize_proxy_tag "$name")" || return 1
+  make_work_dir
+  candidate="${WORK_DIR}/${tag}.json"
+  vless_uri_to_json "$uri" "$candidate" "$tag" || return 1
   install_proxy_candidate "$candidate" "$tag"
 }
 
 add_guided_proxy() {
   local protocol="$1"
   local name tag address port user password candidate
-  prompt_value name 'Proxy name (letters/numbers/hyphens)' "$protocol"
-  tag="$(normalize_proxy_tag "$name")"
-  read -r -p 'Server address: ' address
-  read -r -p 'Server port: ' port
-  validate_server_address "$address" || die "invalid proxy server address"
-  validate_port "$port" || die "invalid proxy server port"
-  read -r -p 'Username (empty for no authentication): ' user
+  prompt_value_or_return name '代理名称' "$protocol" || return 0
+  tag="$(normalize_proxy_tag "$name")" || return 1
+  read -r -p '服务器地址（0 返回）：' address || return 1
+  [[ "$address" != '0' ]] || return 0
+  read -r -p '服务器端口（0 返回）：' port || return 1
+  [[ "$port" != '0' ]] || return 0
+  validate_server_address "$address" || { warn "代理服务器地址无效"; return 1; }
+  validate_port "$port" || { warn "代理服务器端口无效"; return 1; }
+  port="$((10#$port))"
+  read -r -p '用户名（留空表示无认证，0 返回）：' user || return 1
+  [[ "$user" != '0' ]] || return 0
   password=''
   if [[ -n "$user" ]]; then
     read -r -s -p 'Password: ' password
@@ -1415,13 +2148,11 @@ add_guided_proxy() {
 
 delete_proxy_outbound() {
   local tag target backup routes_backup
-  list_proxy_outbounds
-  read -r -p 'Proxy tag to delete: ' tag
-  [[ "$tag" =~ ^proxy-[a-z0-9][a-z0-9-]{0,31}$ ]] || die "invalid proxy tag"
+  select_proxy_tag tag || return 0
   target="${PROXY_DIR}/${tag}.json"
-  [[ -f "$target" ]] || die "proxy not found: $tag"
-  prompt_yes_no PROXY_DELETE_CONFIRM "Delete ${tag} and its routing rule?" off
-  [[ "$PROXY_DELETE_CONFIRM" == "on" ]] || { info "cancelled"; return 0; }
+  [[ -f "$target" ]] || { warn "找不到代理：$tag"; return 1; }
+  prompt_yes_no PROXY_DELETE_CONFIRM "删除 ${tag} 及其分流规则？" off
+  [[ "$PROXY_DELETE_CONFIRM" == "on" ]] || { info "已取消"; return 0; }
   install -d -m 0700 "${BACKUP_DIR}/deleted-proxies"
   backup="${BACKUP_DIR}/deleted-proxies/${tag}-$(date -u +%Y%m%dT%H%M%SZ).json"
   make_work_dir
@@ -1434,7 +2165,7 @@ delete_proxy_outbound() {
     cp -a "$routes_backup" "$ROUTES_FILE"
     return 1
   fi
-  info "Deleted proxy; recoverable backup: $backup"
+  info "代理已删除；可恢复备份：$backup"
 }
 
 run_proxy_manager() {
@@ -1444,7 +2175,7 @@ run_proxy_manager() {
     printf '\n第三方代理出口管理\n'
     cat <<'EOF'
   1) 查看已导入代理
-  2) 导入 Xray 出站 JSON 或完整客户端配置
+  2) 导入 VLESS REALITY 分享链接
   3) 向导添加 SOCKS5 代理
   4) 向导添加 HTTP 代理
   5) 删除已导入代理
@@ -1454,10 +2185,10 @@ EOF
     read -r -p '请选择：' choice
     case "$choice" in
       1) list_proxy_outbounds; pause_menu ;;
-      2) import_proxy_json; pause_menu ;;
-      3) warn 'SOCKS5 does not encrypt public-network traffic'; add_guided_proxy socks; pause_menu ;;
-      4) warn 'HTTP proxy does not encrypt public-network traffic'; add_guided_proxy http; pause_menu ;;
-      5) delete_proxy_outbound; pause_menu ;;
+      2) import_vless_uri || warn 'VLESS 链接未导入'; pause_menu ;;
+      3) warn 'SOCKS5 does not encrypt public-network traffic'; add_guided_proxy socks || warn 'SOCKS5 代理未添加'; pause_menu ;;
+      4) warn 'HTTP proxy does not encrypt public-network traffic'; add_guided_proxy http || warn 'HTTP 代理未添加'; pause_menu ;;
+      5) delete_proxy_outbound || warn '代理未删除'; pause_menu ;;
       0) return ;;
       *) warn "invalid menu selection"; pause_menu ;;
     esac
@@ -1467,10 +2198,13 @@ EOF
 run_install() {
   require_root
   require_linux_systemd
+  load_state
+  if ! apply_defaults_and_prompt; then
+    info "已取消安装，未修改现有配置"
+    return 0
+  fi
   acquire_lock
   install_dependencies
-  load_state
-  apply_defaults_and_prompt
   ensure_managed_state
   validate_settings
   [[ -n "$SERVER_ADDRESS" ]] || detect_public_address
@@ -1502,13 +2236,17 @@ run_install() {
 }
 
 run_configure() {
+  if (( NON_INTERACTIVE == 0 && CONFIG_OPTION_EXPLICIT == 0 )) && [[ -t 0 ]]; then
+    run_settings_manager
+    return
+  fi
   require_root
   require_linux_systemd
   acquire_lock
   install_dependencies
   [[ -x "$XRAY_BIN" ]] || die "Xray is not installed; run the install action first"
   load_state
-  apply_defaults_and_prompt
+  apply_saved_defaults
   ensure_managed_state
   validate_settings
   [[ -n "$SERVER_ADDRESS" ]] || detect_public_address
@@ -1521,14 +2259,51 @@ run_configure() {
   client_uri
 }
 
+recent_xray_versions() {
+  github_json 'https://api.github.com/repos/XTLS/Xray-core/releases?per_page=12' \
+    | tr ',' '\n' \
+    | sed -nE 's/^[[:space:]]*"tag_name":[[:space:]]*"([^"]+)".*/\1/p' \
+    | head -n 12
+}
+
+select_xray_version() {
+  local variable_name="$1"
+  local version choice index
+  local -a versions=(latest)
+  while IFS= read -r version; do
+    [[ -n "$version" ]] && versions+=("$version")
+  done < <(recent_xray_versions)
+
+  while true; do
+    printf '\n可用 Xray Core 版本\n'
+    printf '  1) latest（最新稳定版）\n'
+    for ((index = 1; index < ${#versions[@]}; index++)); do
+      printf '  %s) %s\n' "$((index + 1))" "${versions[$index]}"
+    done
+    printf '  0) 返回\n'
+    read -r -p '请选择版本 [1]：' choice || return 1
+    choice="${choice:-1}"
+    [[ "$choice" != '0' ]] || return 1
+    if [[ "$choice" =~ ^[0-9]+$ ]] \
+      && (( 10#$choice >= 1 && 10#$choice <= ${#versions[@]} )); then
+      printf -v "$variable_name" '%s' "${versions[$((10#$choice - 1))]}"
+      return 0
+    fi
+    warn "无效选项"
+  done
+}
+
 run_update() {
   require_root
   require_linux_systemd
   acquire_lock
   install_dependencies
   [[ -x "$XRAY_BIN" ]] || die "Xray is not installed; run the install action first"
-  if (( NON_INTERACTIVE == 0 )) && [[ -t 0 ]]; then
-    prompt_value XRAY_VERSION 'Xray Core version (latest or vX.Y.Z)' "$XRAY_VERSION"
+  if (( NON_INTERACTIVE == 0 && XRAY_VERSION_EXPLICIT == 0 )) && [[ -t 0 ]]; then
+    if ! select_xray_version XRAY_VERSION; then
+      info "已取消更新"
+      return 0
+    fi
   fi
   download_xray_release
   if [[ -f "$CONFIG_FILE" ]]; then
@@ -1545,6 +2320,90 @@ run_update() {
     start_service_or_rollback "$snapshot"
   fi
   info "Xray Core updated from ${current_version:-unknown} to ${RESOLVED_XRAY_VERSION}"
+}
+
+validate_recursive_removal_target() {
+  local target="$1"
+  [[ "$target" == /* ]] || return 1
+  local resolved="$target"
+  if command -v readlink >/dev/null 2>&1; then
+    resolved="$(readlink -m -- "$target")" || return 1
+  fi
+  case "$resolved" in
+    /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/usr/local|/var)
+      return 1
+      ;;
+  esac
+  [[ "$resolved" == */*/* ]]
+}
+
+validate_managed_file_target() {
+  local target="$1"
+  local expected_name="$2"
+  [[ "$target" == /* && "$(basename -- "$target")" == "$expected_name" ]]
+}
+
+remove_managed_files() {
+  validate_recursive_removal_target "$STATE_DIR" \
+    || die "refusing unsafe state-directory removal target: $STATE_DIR"
+  validate_managed_file_target "$SERVICE_FILE" 'xray.service' \
+    || die "refusing unsafe service-file removal target: $SERVICE_FILE"
+  validate_managed_file_target "$CONFIG_FILE" 'config.json' \
+    || die "refusing unsafe config-file removal target: $CONFIG_FILE"
+  validate_managed_file_target "$XRAY_BIN" 'xray' \
+    || die "refusing unsafe Xray binary removal target: $XRAY_BIN"
+  validate_managed_file_target "$WGCF_BIN" 'wgcf' \
+    || die "refusing unsafe wgcf binary removal target: $WGCF_BIN"
+
+  rm -f -- "$SERVICE_FILE" "$CONFIG_FILE" "$XRAY_BIN" \
+    "${ASSET_DIR}/geoip.dat" "${ASSET_DIR}/geosite.dat" "$WGCF_BIN" \
+    "${SERVICE_FILE}.xray-node-new" "${CONFIG_FILE}.xray-node-new" \
+    "${XRAY_BIN}.xray-node-new" "${ASSET_DIR}/geoip.dat.xray-node-new" \
+    "${ASSET_DIR}/geosite.dat.xray-node-new" "$WGCF_BIN.xray-node-new"
+  rm -rf -- "$STATE_DIR"
+
+  rmdir -- "$CONFIG_DIR" 2>/dev/null || true
+  rmdir -- "$ASSET_DIR" 2>/dev/null || true
+  rmdir -- "$(dirname "$WGCF_BIN")" 2>/dev/null || true
+}
+
+run_uninstall() {
+  require_root
+  require_linux_systemd
+  acquire_lock
+  if [[ ! -f "$STATE_FILE" ]]; then
+    info "未发现由本脚本管理的安装，未删除任何文件"
+    return 0
+  fi
+  load_state
+
+  if (( NON_INTERACTIVE == 0 )) && [[ -t 0 ]]; then
+    cat <<EOF
+
+将停止 Xray，并清除：
+  ${SERVICE_FILE}
+  ${CONFIG_FILE}
+  ${XRAY_BIN}
+  ${ASSET_DIR}/geoip.dat、geosite.dat
+  ${STATE_DIR}（含 WARP/代理凭据与备份）
+
+不会自动删除无法确认归属的防火墙规则或 xray 系统用户。
+EOF
+    local confirmation
+    read -r -p '输入 UNINSTALL 确认，输入 0 返回：' confirmation
+    [[ "$confirmation" != '0' ]] || { info "已取消卸载"; return 0; }
+    [[ "$confirmation" == 'UNINSTALL' ]] || { warn "确认文本不匹配，已取消"; return 0; }
+  elif (( CONFIRM_UNINSTALL != 1 )); then
+    die "non-interactive uninstall requires --yes"
+  fi
+
+  systemctl disable --now xray.service >/dev/null 2>&1 \
+    || warn "Xray 服务未运行或无法停用，继续清理托管文件"
+  remove_managed_files
+  systemctl daemon-reload
+  systemctl reset-failed xray.service >/dev/null 2>&1 || true
+  info "Xray 节点及脚本托管数据已清除"
+  warn "如曾由脚本放行端口，请确认无其他服务使用后再通过现有防火墙工具删除对应规则"
 }
 
 run_status() {
@@ -1571,10 +2430,7 @@ run_status() {
 }
 
 run_versions() {
-  github_json 'https://api.github.com/repos/XTLS/Xray-core/releases?per_page=12' \
-    | tr ',' '\n' \
-    | sed -nE 's/^[[:space:]]*"tag_name":[[:space:]]*"([^"]+)".*/\1/p' \
-    | head -n 12
+  recent_xray_versions
 }
 
 dispatch_action() {
@@ -1588,6 +2444,7 @@ dispatch_action() {
     status) run_status ;;
     client) require_root; client_uri ;;
     versions) run_versions ;;
+    uninstall) run_uninstall ;;
   esac
 }
 
@@ -1596,15 +2453,15 @@ interactive_main_menu() {
     cat <<'EOF'
 
 Xray 节点管理
-  1) 安装或重装核心节点
-  2) 修改核心节点（保留 UUID 和 REALITY 密钥）
-  3) 管理 WARP 出口
-  4) 管理 geosite 分流规则
-  5) 导入或管理第三方代理
-  6) 更新 Xray Core
-  7) 查看运行状态
-  8) 显示客户端链接
-  9) 查看近期 Xray 版本
+  1) 一键安装或重装（含 WARP）
+  2) 逐项修改节点设置
+  3) 管理分流规则
+  4) 导入或管理第三方代理
+  5) 更新 Xray Core
+  6) 查看运行状态
+  7) 显示客户端链接
+  8) 查看近期 Xray 版本
+  9) 一键卸载并清除
   0) 退出
 EOF
     local choice selected_action
@@ -1612,13 +2469,13 @@ EOF
     case "${choice:-1}" in
       1) selected_action='install' ;;
       2) selected_action='configure' ;;
-      3) selected_action='warp' ;;
-      4) selected_action='routing' ;;
-      5) selected_action='proxy' ;;
-      6) selected_action='update' ;;
-      7) selected_action='status' ;;
-      8) selected_action='client' ;;
-      9) selected_action='versions' ;;
+      3) selected_action='routing' ;;
+      4) selected_action='proxy' ;;
+      5) selected_action='update' ;;
+      6) selected_action='status' ;;
+      7) selected_action='client' ;;
+      8) selected_action='versions' ;;
+      9) selected_action='uninstall' ;;
       0) info 'bye'; return 0 ;;
       *) warn "invalid menu selection"; pause_menu; continue ;;
     esac
@@ -1632,7 +2489,7 @@ EOF
       warn "operation failed; returning to the main menu"
     fi
     case "$selected_action" in
-      warp|routing|proxy) ;;
+      configure|warp|routing|proxy) ;;
       *) pause_menu ;;
     esac
   done

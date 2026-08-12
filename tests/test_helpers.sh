@@ -21,6 +21,12 @@ assert_equal() {
 assert_equal 'geosite:google,geosite:netflix' \
   "$(normalize_geosites 'google, geosite:netflix google')" \
   'geosite normalization and deduplication'
+assert_equal 'geosite:openai,domain:chatgpt.com,ip:1.1.1.1/32,ip:2001:db8::/32' \
+  "$(normalize_route_matchers 'geosite:openai,domain:chatgpt.com,ip:1.1.1.1/32,ip:2001:db8::/32 domain:chatgpt.com')" \
+  'mixed route normalization and deduplication'
+assert_equal 'domain:example.com,domain:api.example.com' \
+  "$(normalize_matchers_for_type domain 'example.com,api.example.com')" \
+  'guided domain matcher normalization'
 
 IP_PREFERENCE=4
 assert_equal 'UseIPv4v6' "$(direct_strategy)" 'IPv4 direct preference'
@@ -35,9 +41,18 @@ assert_equal 'proxy-tokyo-1' "$(normalize_proxy_tag 'Tokyo 1')" 'proxy tag norma
 
 validate_port 443 || fail 'valid port rejected'
 if validate_port 65536; then fail 'invalid port accepted'; fi
+if validate_port 999999999999999999999; then fail 'oversized port accepted'; fi
 validate_hostname 'www.lovelive-anime.jp' || fail 'valid SNI rejected'
 if validate_hostname 'https://example.com'; then fail 'URL accepted as SNI'; fi
+validate_server_address '2001:db8::1' || fail 'valid IPv6 server address rejected'
+validate_server_address 'node.example.com' || fail 'valid DNS server address rejected'
+if validate_server_address '999.999.999.999'; then fail 'invalid IPv4 server address accepted'; fi
 if (normalize_geosites 'google,bad"tag' >/dev/null 2>&1); then fail 'unsafe geosite accepted'; fi
+validate_ip_or_cidr '192.0.2.1/24' || fail 'valid IPv4 CIDR rejected'
+validate_ip_or_cidr '2001:db8::1/64' || fail 'valid IPv6 CIDR rejected'
+if validate_ip_or_cidr '192.0.2.999'; then fail 'invalid IPv4 accepted'; fi
+if validate_ip_or_cidr '2001:db8:::1'; then fail 'invalid IPv6 accepted'; fi
+if (normalize_route_matchers 'domain:not_a_domain' >/dev/null 2>&1); then fail 'invalid domain route accepted'; fi
 validate_outbound_tag 'proxy-tokyo-1' || fail 'valid imported proxy tag rejected'
 if validate_outbound_tag 'proxy-Bad_Tag'; then fail 'invalid imported proxy tag accepted'; fi
 
