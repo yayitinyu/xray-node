@@ -27,6 +27,10 @@ printf '%s\n' \
   'proxy-beta|ip:198.51.100.0/24' >"$ROUTES_FILE"
 WARP_ENABLED='off'
 
+value='old'
+prompt_value_or_return value '测试值' 'old' <<<'new' >/dev/null
+[[ "$value" == 'new' ]] || fail 'prompt did not update a caller variable named value'
+
 selected=''
 select_outbound_tag selected <<<'4' >/dev/null
 [[ "$selected" == 'proxy-alpha' ]] || fail 'outbound number did not select proxy-alpha'
@@ -38,6 +42,16 @@ select_proxy_tag selected <<<'2' >/dev/null
 selected=''
 select_route_outbound selected <<<'2' >/dev/null
 [[ "$selected" == 'proxy-beta' ]] || fail 'route number did not select proxy-beta'
+
+# Match the caller variable name used by run_routing_manager. This previously
+# exposed a Bash dynamic-scope collision and left the caller unset under set -u.
+select_route_with_unset_caller() {
+  local outbound_tag
+  select_route_outbound outbound_tag <<<'2' >/dev/null
+  printf '%s\n' "$outbound_tag"
+}
+[[ "$(select_route_with_unset_caller)" == 'proxy-beta' ]] \
+  || fail 'route selection did not update the caller outbound_tag'
 
 selected=''
 select_route_matcher selected warp <<<'2' >/dev/null

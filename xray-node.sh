@@ -440,9 +440,9 @@ prompt_value() {
   local variable_name="$1"
   local message="$2"
   local default_value="$3"
-  local value
-  read -r -p "${message} [${default_value}]: " value
-  printf -v "$variable_name" '%s' "${value:-$default_value}"
+  local entered_value
+  read -r -p "${message} [${default_value}]: " entered_value
+  printf -v "$variable_name" '%s' "${entered_value:-$default_value}"
 }
 
 prompt_yes_no() {
@@ -451,14 +451,14 @@ prompt_yes_no() {
   local default_value="$3"
   local suffix='[y/N]'
   [[ "$default_value" == "on" ]] && suffix='[Y/n]'
-  local value
-  read -r -p "${message} ${suffix}: " value
-  value="${value,,}"
-  if [[ -z "$value" ]]; then
+  local answer
+  read -r -p "${message} ${suffix}: " answer
+  answer="${answer,,}"
+  if [[ -z "$answer" ]]; then
     printf -v "$variable_name" '%s' "$default_value"
-  elif [[ "$value" == "y" || "$value" == "yes" ]]; then
+  elif [[ "$answer" == "y" || "$answer" == "yes" ]]; then
     printf -v "$variable_name" '%s' 'on'
-  elif [[ "$value" == "n" || "$value" == "no" ]]; then
+  elif [[ "$answer" == "n" || "$answer" == "no" ]]; then
     printf -v "$variable_name" '%s' 'off'
   else
     die "please answer yes or no"
@@ -469,10 +469,10 @@ prompt_value_or_return() {
   local variable_name="$1"
   local message="$2"
   local default_value="$3"
-  local value
-  read -r -p "${message} [${default_value}]（0 返回）: " value || return 1
-  [[ "$value" != "0" ]] || return 1
-  printf -v "$variable_name" '%s' "${value:-$default_value}"
+  local entered_value
+  read -r -p "${message} [${default_value}]（0 返回）: " entered_value || return 1
+  [[ "$entered_value" != "0" ]] || return 1
+  printf -v "$variable_name" '%s' "${entered_value:-$default_value}"
 }
 
 prompt_yes_no_or_return() {
@@ -481,11 +481,11 @@ prompt_yes_no_or_return() {
   local default_value="$3"
   local suffix='[y/N/0]'
   [[ "$default_value" == "on" ]] && suffix='[Y/n/0]'
-  local value
+  local answer
   while true; do
-    read -r -p "${message} ${suffix}: " value || return 1
-    value="${value,,}"
-    case "$value" in
+    read -r -p "${message} ${suffix}: " answer || return 1
+    answer="${answer,,}"
+    case "$answer" in
       0) return 1 ;;
       '') printf -v "$variable_name" '%s' "$default_value"; return 0 ;;
       y|yes) printf -v "$variable_name" '%s' 'on'; return 0 ;;
@@ -1627,10 +1627,10 @@ list_route_records() {
 
 select_route_outbound() {
   local variable_name="$1"
-  local outbound_tag matchers choice
+  local record_tag record_matchers choice
   local -a tags=()
-  while IFS='|' read -r outbound_tag matchers; do
-    [[ -n "$outbound_tag" && -n "$matchers" ]] && tags+=("$outbound_tag")
+  while IFS='|' read -r record_tag record_matchers; do
+    [[ -n "$record_tag" && -n "$record_matchers" ]] && tags+=("$record_tag")
   done <"$ROUTES_FILE"
   (( ${#tags[@]} > 0 )) || { warn "暂无可编辑的分流规则"; return 1; }
   while true; do
@@ -1645,6 +1645,161 @@ select_route_outbound() {
     fi
     warn "无效选项"
   done
+}
+
+prompt_route_matchers() {
+  local variable_name="$1"
+  local selected_type raw_values normalized_values
+  select_matcher_type selected_type || return 1
+  read -r -p '请输入一个或多个值（逗号分隔，0 返回）：' raw_values || return 1
+  [[ "$raw_values" != '0' ]] || return 1
+  if ! normalized_values="$(normalize_matchers_for_type "$selected_type" "$raw_values")"; then
+    warn "匹配项格式无效，未修改分流规则"
+    return 1
+  fi
+  printf -v "$variable_name" '%s' "$normalized_values"
+}
+
+route_record_exists() {
+  route_record_matchers "$1" >/dev/null 2>&1
+}
+
+move_route_record() {
+  local old_tag="$1"
+  local new_tag="$2"
+  validate_outbound_tag "$new_tag" || die "invalid route outbound tag: $new_tag"
+  [[ "$old_tag" != "$new_tag" ]] || return 0
+  route_record_exists "$new_tag" && return 2
+
+  local existing_matchers temporary
+  existing_matchers="$(route_record_matchers "$old_tag")" || return 1
+  temporary="${ROUTES_FILE}.new"
+  awk -F'|' -v tag="$old_tag" '$1 != tag && NF == 2 {print $0}' "$ROUTES_FILE" >"$temporary"
+  printf '%s|%s\n' "$new_tag" "$existing_matchers" >>"$temporary"
+  chmod 0600 "$temporary"
+  mv -f "$temporary" "$ROUTES_FILE"
+}
+
+prepare_routes_backup() {
+  local variable_name="$1"
+  local generated_backup
+  make_work_dir
+  generated_backup="${WORK_DIR}/routes.conf.backup"
+  cp -a "$ROUTES_FILE" "$generated_backup"
+  printf -v "$variable_name" '%s' "$generated_backup"
+}
+
+activate_route_change() {
+  local backup_path="$1"
+  if apply_manager_change; then
+    return 0
+  fi
+  cp -a "$backup_path" "$ROUTES_FILE"
+  warn "分流规则已恢复到修改前状态"
+  return 1
+}
+
+add_routing_rule() {
+  local selected_outbound new_matchers backup_path existing_matchers=''
+  select_outbound_tag selected_outbound || return 0
+  existing_matchers="$(route_record_matchers "$selected_outbound" 2>/dev/null || true)"
+  if [[ -n "$existing_matchers" ]]; then
+    info "${selected_outbound} 已有规则；新匹配项将合并到现有规则"
+  fi
+  prompt_route_matchers new_matchers || return 0
+  prepare_routes_backup backup_path
+  add_route_matchers "$selected_outbound" "$new_matchers"
+  activate_route_change "$backup_path"
+}
+
+replace_routing_matchers() {
+  local selected_outbound="$1"
+  local replacement_matchers backup_path
+  prompt_route_matchers replacement_matchers || return 0
+  prepare_routes_backup backup_path
+  set_route_record "$selected_outbound" "$replacement_matchers"
+  activate_route_change "$backup_path"
+}
+
+append_routing_matchers() {
+  local selected_outbound="$1"
+  local new_matchers backup_path
+  prompt_route_matchers new_matchers || return 0
+  prepare_routes_backup backup_path
+  add_route_matchers "$selected_outbound" "$new_matchers"
+  activate_route_change "$backup_path"
+}
+
+delete_routing_matcher() {
+  local selected_outbound="$1"
+  local selected_matcher matchers backup_path
+  select_route_matcher selected_matcher "$selected_outbound" || return 0
+  matchers="$(route_record_matchers "$selected_outbound")" || return 1
+  if [[ "$matchers" != *,* ]]; then
+    prompt_yes_no ROUTE_MATCHER_DELETE_CONFIRM '删除最后一个匹配项会同时删除整条规则，继续？' off
+    [[ "$ROUTE_MATCHER_DELETE_CONFIRM" == 'on' ]] || { info '已取消'; return 0; }
+  fi
+  prepare_routes_backup backup_path
+  remove_route_matcher "$selected_outbound" "$selected_matcher"
+  activate_route_change "$backup_path"
+}
+
+move_routing_rule() {
+  local current_outbound="$1"
+  local new_outbound backup_path move_status
+  select_outbound_tag new_outbound || return 0
+  [[ "$new_outbound" != "$current_outbound" ]] || { info '出口未变化'; return 0; }
+  if route_record_exists "$new_outbound"; then
+    warn "${new_outbound} 已有分流规则；请先编辑或删除该规则"
+    return 0
+  fi
+  prepare_routes_backup backup_path
+  move_status=0
+  move_route_record "$current_outbound" "$new_outbound" || move_status=$?
+  if (( move_status != 0 )); then
+    cp -a "$backup_path" "$ROUTES_FILE"
+    warn "无法修改规则出口"
+    return 1
+  fi
+  activate_route_change "$backup_path"
+}
+
+edit_routing_rule() {
+  local selected_outbound choice
+  select_route_outbound selected_outbound || return 0
+  while route_record_exists "$selected_outbound"; do
+    printf '\n编辑规则：%s\n' "$selected_outbound"
+    cat <<'EOF'
+  1) 替换全部匹配项
+  2) 添加匹配项
+  3) 删除匹配项
+  4) 修改出口
+  0) 返回分流菜单
+EOF
+    read -r -p '请选择：' choice || return 0
+    case "$choice" in
+      1) replace_routing_matchers "$selected_outbound"; pause_menu ;;
+      2) append_routing_matchers "$selected_outbound"; pause_menu ;;
+      3) delete_routing_matcher "$selected_outbound"; pause_menu ;;
+      4)
+        move_routing_rule "$selected_outbound"
+        pause_menu
+        return 0
+        ;;
+      0) return 0 ;;
+      *) warn "无效选项"; pause_menu ;;
+    esac
+  done
+}
+
+delete_routing_rule() {
+  local selected_outbound backup_path
+  select_route_outbound selected_outbound || return 0
+  prompt_yes_no ROUTE_DELETE_CONFIRM "删除 ${selected_outbound} 的全部分流？" off
+  [[ "$ROUTE_DELETE_CONFIRM" == 'on' ]] || { info '已取消'; return 0; }
+  prepare_routes_backup backup_path
+  remove_route_record "$selected_outbound"
+  activate_route_change "$backup_path"
 }
 
 select_route_matcher() {
@@ -1751,60 +1906,19 @@ run_routing_manager() {
     printf '\n分流规则管理\n'
     cat <<'EOF'
   1) 查看分流规则
-  2) 向出口添加匹配项
-  3) 删除一个匹配项
-  4) 删除某出口的全部分流
+  2) 添加规则
+  3) 编辑规则
+  4) 删除规则
   5) 查看可用出口
   0) 返回主菜单
 EOF
-    local choice outbound_tag matcher_type raw_matchers matchers selected_matcher backup
+    local choice
     read -r -p '请选择：' choice
     case "$choice" in
       1) list_route_records; pause_menu ;;
-      2)
-        select_outbound_tag outbound_tag || continue
-        select_matcher_type matcher_type || continue
-        read -r -p '请输入一个或多个值（逗号分隔，0 返回）：' raw_matchers || continue
-        [[ "$raw_matchers" != '0' ]] || continue
-        if ! matchers="$(normalize_matchers_for_type "$matcher_type" "$raw_matchers")"; then
-          warn "匹配项格式无效，未修改分流规则"
-          pause_menu
-          continue
-        fi
-        make_work_dir
-        backup="${WORK_DIR}/routes.conf.backup"
-        cp -a "$ROUTES_FILE" "$backup"
-        add_route_matchers "$outbound_tag" "$matchers"
-        if ! apply_manager_change; then
-          cp -a "$backup" "$ROUTES_FILE"
-        fi
-        pause_menu
-        ;;
-      3)
-        select_route_outbound outbound_tag || continue
-        select_route_matcher selected_matcher "$outbound_tag" || continue
-        make_work_dir
-        backup="${WORK_DIR}/routes.conf.backup"
-        cp -a "$ROUTES_FILE" "$backup"
-        remove_route_matcher "$outbound_tag" "$selected_matcher"
-        if ! apply_manager_change; then
-          cp -a "$backup" "$ROUTES_FILE"
-        fi
-        pause_menu
-        ;;
-      4)
-        select_route_outbound outbound_tag || continue
-        prompt_yes_no ROUTE_DELETE_CONFIRM "删除 ${outbound_tag} 的全部分流？" off
-        [[ "$ROUTE_DELETE_CONFIRM" == "on" ]] || { info "已取消"; continue; }
-        make_work_dir
-        backup="${WORK_DIR}/routes.conf.backup"
-        cp -a "$ROUTES_FILE" "$backup"
-        remove_route_record "$outbound_tag"
-        if ! apply_manager_change; then
-          cp -a "$backup" "$ROUTES_FILE"
-        fi
-        pause_menu
-        ;;
+      2) add_routing_rule; pause_menu ;;
+      3) edit_routing_rule ;;
+      4) delete_routing_rule; pause_menu ;;
       5) list_available_outbounds; pause_menu ;;
       0) return ;;
       *) warn "invalid menu selection"; pause_menu ;;
@@ -1976,16 +2090,85 @@ url_decode() {
   printf '%s\n' "$decoded"
 }
 
-vless_uri_default_name() {
+base64_decode() {
+  local encoded="$1"
+  [[ -n "$encoded" && "$encoded" != *$'\r'* && "$encoded" != *$'\n'* ]] || return 1
+  [[ "$encoded" =~ ^[A-Za-z0-9+/_-]*={0,2}$ ]] || return 1
+
+  local normalized="${encoded//-/+}"
+  normalized="${normalized//_/\/}"
+  normalized="${normalized%%=*}"
+  case $((${#normalized} % 4)) in
+    0) ;;
+    2) normalized+='==' ;;
+    3) normalized+='=' ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "$normalized" | openssl base64 -d -A 2>/dev/null
+}
+
+share_uri_fragment_name() {
   local uri="$1"
-  local fragment='vless'
+  local fallback="$2"
+  local fragment="$fallback"
   if [[ "$uri" == *'#'* && -n "${uri#*#}" ]]; then
-    fragment="$(url_decode "${uri#*#}")" || fragment='vless'
+    fragment="$(url_decode "${uri#*#}")" || fragment="$fallback"
   fi
   if ! normalize_proxy_tag "$fragment" >/dev/null 2>&1; then
-    fragment='vless'
+    fragment="$fallback"
   fi
   printf '%s\n' "$fragment"
+}
+
+vless_uri_default_name() {
+  share_uri_fragment_name "$1" vless
+}
+
+vmess_uri_default_name() {
+  local uri="$1"
+  local encoded decoded name='vmess'
+  encoded="${uri#vmess://}"
+  encoded="${encoded%%#*}"
+  if decoded="$(base64_decode "$encoded")"; then
+    name="$(jq -r 'if type == "object" then (.ps // "vmess") else "vmess" end' <<<"$decoded" 2>/dev/null || printf vmess)"
+  fi
+  if ! normalize_proxy_tag "$name" >/dev/null 2>&1; then
+    name='vmess'
+  fi
+  printf '%s\n' "$name"
+}
+
+proxy_uri_default_name() {
+  case "$1" in
+    vless://*) vless_uri_default_name "$1" ;;
+    vmess://*) vmess_uri_default_name "$1" ;;
+    trojan://*) share_uri_fragment_name "$1" trojan ;;
+    ss://*) share_uri_fragment_name "$1" shadowsocks ;;
+    *) printf 'proxy\n' ;;
+  esac
+}
+
+parse_uri_host_port() {
+  local authority_value="${1%/}"
+  local host_variable="$2"
+  local port_variable="$3"
+  local result_host result_port result_suffix
+  if [[ "$authority_value" == \[* ]]; then
+    [[ "$authority_value" == *']:'* ]] || return 1
+    result_host="${authority_value#\[}"
+    result_host="${result_host%%\]*}"
+    result_suffix="${authority_value#*\]}"
+    result_port="${result_suffix#:}"
+  else
+    [[ "$authority_value" == *:* ]] || return 1
+    result_host="${authority_value%:*}"
+    result_port="${authority_value##*:}"
+    [[ "$result_host" != *:* ]] || return 1
+  fi
+  validate_server_address "$result_host" || return 1
+  validate_port "$result_port" || return 1
+  printf -v "$host_variable" '%s' "$result_host"
+  printf -v "$port_variable" '%s' "$((10#$result_port))"
 }
 
 vless_uri_to_json() {
@@ -2100,16 +2283,212 @@ vless_uri_to_json() {
     ' >"$candidate"
 }
 
-import_vless_uri() {
+vmess_uri_to_json() {
+  local uri="$1"
+  local candidate="$2"
+  local tag="$3"
+  [[ "$uri" == vmess://* ]] || { warn "VMess 链接必须以 vmess:// 开头"; return 1; }
+  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "VMess 链接不能包含换行"; return 1; }
+
+  local encoded="${uri#vmess://}"
+  encoded="${encoded%%#*}"
+  local decoded
+  decoded="$(base64_decode "$encoded")" || { warn "VMess 链接的 Base64 编码无效"; return 1; }
+  jq -e 'type == "object"' <<<"$decoded" >/dev/null 2>&1 \
+    || { warn "VMess 链接内容不是有效 JSON"; return 1; }
+
+  local version address port user_id alter_id security network transport_security server_name path_value host_header header_type fingerprint
+  version="$(jq -r '.v // "2" | tostring' <<<"$decoded")"
+  address="$(jq -r '.add // empty | tostring' <<<"$decoded")"
+  port="$(jq -r '.port // empty | tostring' <<<"$decoded")"
+  user_id="$(jq -r '.id // empty | tostring' <<<"$decoded")"
+  alter_id="$(jq -r '.aid // "0" | tostring' <<<"$decoded")"
+  security="$(jq -r '.scy // "auto" | tostring | ascii_downcase' <<<"$decoded")"
+  network="$(jq -r '.net // "tcp" | tostring | ascii_downcase' <<<"$decoded")"
+  transport_security="$(jq -r '.tls // "none" | tostring | ascii_downcase' <<<"$decoded")"
+  server_name="$(jq -r '.sni // empty | tostring' <<<"$decoded")"
+  path_value="$(jq -r '.path // "/" | tostring' <<<"$decoded")"
+  host_header="$(jq -r '.host // empty | tostring' <<<"$decoded")"
+  header_type="$(jq -r '.type // "none" | tostring | ascii_downcase' <<<"$decoded")"
+  fingerprint="$(jq -r '.fp // empty | tostring | ascii_downcase' <<<"$decoded")"
+
+  [[ "$version" == '2' ]] || { warn "仅支持 VMess 分享链接版本 2"; return 1; }
+  validate_server_address "$address" || { warn "VMess 服务器地址无效"; return 1; }
+  validate_port "$port" || { warn "VMess 服务器端口无效"; return 1; }
+  port="$((10#$port))"
+  [[ "$user_id" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] \
+    || { warn "VMess 用户 ID 必须是 UUID"; return 1; }
+  [[ "$alter_id" == '0' ]] \
+    || { warn "当前 Xray 仅支持 alterId=0 的 VMess 节点"; return 1; }
+  [[ "$security" =~ ^(auto|aes-128-gcm|chacha20-poly1305)$ ]] \
+    || { warn "不支持的 VMess 加密方式：$security"; return 1; }
+  [[ "$network" == 'tcp' || "$network" == 'ws' ]] \
+    || { warn "当前 VMess 导入仅支持 TCP 或 WebSocket 传输"; return 1; }
+  [[ -z "$header_type" || "$header_type" == 'none' ]] \
+    || { warn "当前 VMess 导入不支持 HTTP 伪装头"; return 1; }
+  [[ "$transport_security" == 'none' || "$transport_security" == 'tls' ]] \
+    || { warn "当前 VMess 导入仅支持无传输安全或 TLS"; return 1; }
+  [[ "$path_value" == /* && ${#path_value} -le 2048 ]] || { warn "VMess WebSocket 路径无效"; return 1; }
+  path_value="${path_value#/}"
+  [[ -z "$host_header" || "$host_header" =~ ^[A-Za-z0-9.-]+$ ]] || { warn "VMess Host 参数无效"; return 1; }
+  [[ -z "$fingerprint" || "$fingerprint" =~ ^[A-Za-z0-9._-]+$ ]] || { warn "VMess TLS 指纹参数无效"; return 1; }
+  if [[ "$transport_security" == 'tls' ]]; then
+    server_name="${server_name:-${host_header:-$address}}"
+    validate_hostname "$server_name" || { warn "VMess TLS SNI 无效"; return 1; }
+  fi
+
+  jq -n -c --arg tag "$tag" --arg address "$address" --argjson port "$port" \
+    --arg id "$user_id" --arg security "$security" --arg network "$network" \
+    --arg transport_security "$transport_security" --arg server_name "$server_name" \
+    --arg path "$path_value" --arg host "$host_header" --arg fingerprint "$fingerprint" '
+      {
+        tag: $tag,
+        protocol: "vmess",
+        settings: {
+          vnext: [{address: $address, port: $port, users: [{id: $id, security: $security}]}]
+        },
+        streamSettings: ({network: $network, security: $transport_security}
+          + if $network == "tcp" then {tcpSettings: {header: {type: "none"}}}
+            else {wsSettings: ({path: ("/" + $path)}
+              + if $host == "" then {} else {headers: {Host: $host}} end)} end
+          + if $transport_security == "tls" then
+              {tlsSettings: ({serverName: $server_name}
+                + if $fingerprint == "" then {} else {fingerprint: $fingerprint} end)}
+            else {} end)
+      }
+    ' >"$candidate"
+}
+
+trojan_uri_to_json() {
+  local uri="$1"
+  local candidate="$2"
+  local tag="$3"
+  [[ "$uri" == trojan://* ]] || { warn "Trojan 链接必须以 trojan:// 开头"; return 1; }
+  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "Trojan 链接不能包含换行"; return 1; }
+
+  local remainder="${uri#trojan://}"
+  remainder="${remainder%%#*}"
+  local authority query=''
+  authority="${remainder%%\?*}"
+  [[ "$remainder" == *'?'* ]] && query="${remainder#*\?}"
+  [[ "$authority" == *@* && "${authority#*@}" != *@* ]] \
+    || { warn "Trojan 链接的密码或服务器格式无效"; return 1; }
+  local password host_port parsed_host parsed_port
+  password="$(url_decode "${authority%%@*}")" || { warn "Trojan 密码编码无效"; return 1; }
+  host_port="${authority#*@}"
+  parse_uri_host_port "$host_port" parsed_host parsed_port || { warn "Trojan 服务器地址或端口无效"; return 1; }
+  [[ -n "$password" && ${#password} -le 4096 ]] || { warn "Trojan 密码无效"; return 1; }
+
+  local pair raw_key raw_value key value
+  local -a pairs=()
+  local -A parameters=()
+  if [[ -n "$query" ]]; then
+    IFS='&' read -r -a pairs <<<"$query"
+    for pair in "${pairs[@]}"; do
+      [[ "$pair" == *=* ]] || { warn "Trojan 参数格式无效"; return 1; }
+      raw_key="${pair%%=*}"
+      raw_value="${pair#*=}"
+      key="$(url_decode "$raw_key")" || return 1
+      value="$(url_decode "$raw_value")" || return 1
+      key="${key,,}"
+      [[ -z "${parameters[$key]+present}" ]] || { warn "Trojan 参数重复：$key"; return 1; }
+      parameters[$key]="$value"
+    done
+  fi
+  local transport_security="${parameters[security]:-tls}"
+  local network="${parameters[type]:-tcp}"
+  local server_name="${parameters[sni]:-${parameters[peer]:-$parsed_host}}"
+  local fingerprint="${parameters[fp]:-chrome}"
+  [[ "${transport_security,,}" == 'tls' ]] || { warn "公网 Trojan 节点必须使用 TLS"; return 1; }
+  [[ "${network,,}" == 'tcp' ]] || { warn "当前 Trojan 导入仅支持 TCP 传输"; return 1; }
+  validate_hostname "$server_name" || { warn "Trojan TLS SNI 无效"; return 1; }
+  [[ "$fingerprint" =~ ^[A-Za-z0-9._-]+$ ]] || { warn "Trojan 指纹参数无效"; return 1; }
+
+  jq -n -c --arg tag "$tag" --arg address "$parsed_host" --argjson port "$parsed_port" \
+    --arg password "$password" --arg server_name "$server_name" --arg fingerprint "${fingerprint,,}" '
+      {
+        tag: $tag,
+        protocol: "trojan",
+        settings: {address: $address, port: $port, password: $password},
+        streamSettings: {
+          network: "tcp",
+          security: "tls",
+          tlsSettings: {serverName: $server_name, fingerprint: $fingerprint},
+          tcpSettings: {header: {type: "none"}}
+        }
+      }
+    ' >"$candidate"
+}
+
+shadowsocks_uri_to_json() {
+  local uri="$1"
+  local candidate="$2"
+  local tag="$3"
+  [[ "$uri" == ss://* ]] || { warn "Shadowsocks 链接必须以 ss:// 开头"; return 1; }
+  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "Shadowsocks 链接不能包含换行"; return 1; }
+
+  local remainder="${uri#ss://}"
+  remainder="${remainder%%#*}"
+  local without_query="${remainder%%\?*}"
+  if [[ "$remainder" == *'?'* ]]; then
+    local query="${remainder#*\?}"
+    [[ "$query" != plugin=* && "$query" != *'&plugin='* ]] \
+      || { warn "当前不支持带 SIP003 插件的 Shadowsocks 链接"; return 1; }
+  fi
+  without_query="${without_query%/}"
+
+  local userinfo host_port credentials method password parsed_host parsed_port
+  if [[ "$without_query" == *@* ]]; then
+    userinfo="${without_query%%@*}"
+    host_port="${without_query#*@}"
+    if [[ "$userinfo" == *:* ]]; then
+      credentials="$(url_decode "$userinfo")" || { warn "Shadowsocks 凭据编码无效"; return 1; }
+    else
+      credentials="$(base64_decode "$userinfo")" || { warn "Shadowsocks 凭据 Base64 编码无效"; return 1; }
+    fi
+  else
+    local decoded
+    decoded="$(base64_decode "$without_query")" || { warn "Shadowsocks 链接编码无效"; return 1; }
+    [[ "$decoded" == *@* ]] || { warn "Shadowsocks 链接缺少服务器"; return 1; }
+    credentials="${decoded%%@*}"
+    host_port="${decoded#*@}"
+  fi
+  [[ "$credentials" == *:* ]] || { warn "Shadowsocks 链接缺少加密方式或密码"; return 1; }
+  method="${credentials%%:*}"
+  password="${credentials#*:}"
+  parse_uri_host_port "$host_port" parsed_host parsed_port || { warn "Shadowsocks 服务器地址或端口无效"; return 1; }
+  method="${method,,}"
+  [[ "$method" =~ ^(2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305|aes-128-gcm|aes-256-gcm|chacha20-poly1305|chacha20-ietf-poly1305|xchacha20-poly1305|xchacha20-ietf-poly1305)$ ]] \
+    || { warn "Xray 不支持该 Shadowsocks 加密方式：$method"; return 1; }
+  [[ -n "$password" && ${#password} -le 4096 ]] || { warn "Shadowsocks 密码无效"; return 1; }
+
+  jq -n -c --arg tag "$tag" --arg address "$parsed_host" --argjson port "$parsed_port" \
+    --arg method "$method" --arg password "$password" '
+      {tag: $tag, protocol: "shadowsocks",
+       settings: {address: $address, port: $port, method: $method, password: $password}}
+    ' >"$candidate"
+}
+
+share_uri_to_json() {
+  case "$1" in
+    vless://*) vless_uri_to_json "$@" ;;
+    vmess://*) vmess_uri_to_json "$@" ;;
+    trojan://*) trojan_uri_to_json "$@" ;;
+    ss://*) shadowsocks_uri_to_json "$@" ;;
+    *) warn "支持 vless://、vmess://、trojan:// 和 ss:// 分享链接"; return 1 ;;
+  esac
+}
+
+import_proxy_uri() {
   local uri default_name name tag candidate
-  read -r -p '请粘贴 vless:// 链接（0 返回）：' uri || return 1
+  read -r -p '请粘贴分享链接（vless/vmess/trojan/ss，0 返回）：' uri || return 1
   [[ "$uri" != '0' ]] || return 0
-  default_name="$(vless_uri_default_name "$uri")"
+  default_name="$(proxy_uri_default_name "$uri")"
   prompt_value_or_return name '代理名称' "$default_name" || return 0
   tag="$(normalize_proxy_tag "$name")" || return 1
   make_work_dir
   candidate="${WORK_DIR}/${tag}.json"
-  vless_uri_to_json "$uri" "$candidate" "$tag" || return 1
+  share_uri_to_json "$uri" "$candidate" "$tag" || return 1
   install_proxy_candidate "$candidate" "$tag"
 }
 
@@ -2175,7 +2554,7 @@ run_proxy_manager() {
     printf '\n第三方代理出口管理\n'
     cat <<'EOF'
   1) 查看已导入代理
-  2) 导入 VLESS REALITY 分享链接
+  2) 导入分享链接（VLESS / VMess / Trojan / Shadowsocks）
   3) 向导添加 SOCKS5 代理
   4) 向导添加 HTTP 代理
   5) 删除已导入代理
@@ -2185,7 +2564,7 @@ EOF
     read -r -p '请选择：' choice
     case "$choice" in
       1) list_proxy_outbounds; pause_menu ;;
-      2) import_vless_uri || warn 'VLESS 链接未导入'; pause_menu ;;
+      2) import_proxy_uri || warn '分享链接未导入'; pause_menu ;;
       3) warn 'SOCKS5 does not encrypt public-network traffic'; add_guided_proxy socks || warn 'SOCKS5 代理未添加'; pause_menu ;;
       4) warn 'HTTP proxy does not encrypt public-network traffic'; add_guided_proxy http || warn 'HTTP 代理未添加'; pause_menu ;;
       5) delete_proxy_outbound || warn '代理未删除'; pause_menu ;;

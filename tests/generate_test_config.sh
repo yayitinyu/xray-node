@@ -21,6 +21,15 @@ cp "${ROOT_DIR}/tests/fixtures/wgcf-profile.conf" "${WARP_DIR}/wgcf-profile.conf
 mkdir -p "$PROXY_DIR"
 VLESS_URI='vless://16274933-9640-45c0-9931-738a88e36f74@23.129.140.173:23295?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.lovelive-anime.jp&fp=chrome&pbk=yo0dP1GT1EuLkTbGeRzRciMF4JLVREhbMqQuOfoEt3Q&sid=5611b3fe3410f657&type=tcp&headerType=none#DDPS%20VLESS'
 vless_uri_to_json "$VLESS_URI" "${PROXY_DIR}/proxy-upstream.json" 'proxy-upstream'
+VMESS_JSON='{"v":"2","ps":"VMess","add":"vmess.example.com","port":"443","id":"e641f5ad-9397-41e3-bf1a-e8740dfed019","aid":"0","scy":"auto","net":"tcp","type":"none","tls":"none"}'
+VMESS_URI="vmess://$(printf '%s' "$VMESS_JSON" | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+vmess_uri_to_json "$VMESS_URI" "${PROXY_DIR}/proxy-vmess.json" 'proxy-vmess'
+trojan_uri_to_json \
+  'trojan://test-password@trojan.example.com:443?security=tls&sni=trojan.example.com&type=tcp' \
+  "${PROXY_DIR}/proxy-trojan.json" 'proxy-trojan'
+SS_USERINFO="$(printf '%s' 'chacha20-ietf-poly1305:test-password' | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+shadowsocks_uri_to_json "ss://${SS_USERINFO}@ss.example.com:8388" \
+  "${PROXY_DIR}/proxy-shadowsocks.json" 'proxy-shadowsocks'
 printf '%s\n' \
   'warp|geosite:google,domain:example.com,ip:1.1.1.1/32' \
   'proxy-upstream|geosite:netflix,domain:chatgpt.com,ip:2001:db8::/32' >"$ROUTES_FILE"
@@ -43,4 +52,7 @@ jq -e '
     and (.domain | index("geosite:netflix")) != null
     and (.domain | index("domain:chatgpt.com")) != null
     and (.ip | index("2001:db8::/32")) != null)
+  and any(.outbounds[]; .tag == "proxy-vmess" and .protocol == "vmess")
+  and any(.outbounds[]; .tag == "proxy-trojan" and .protocol == "trojan")
+  and any(.outbounds[]; .tag == "proxy-shadowsocks" and .protocol == "shadowsocks")
 ' "$OUTPUT_CONFIG" >/dev/null
