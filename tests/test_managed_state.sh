@@ -54,6 +54,23 @@ set_route_record 'proxy-upstream' 'netflix'
 grep -qx 'proxy-upstream|geosite:netflix' "$ROUTES_FILE" \
   || fail 'proxy route replacement has incorrect matchers'
 
+move_route_record 'proxy-upstream' 'direct'
+grep -qx 'direct|geosite:netflix' "$ROUTES_FILE" \
+  || fail 'route outbound was not changed'
+if grep -q '^proxy-upstream|' "$ROUTES_FILE"; then
+  fail 'old route outbound remained after editing'
+fi
+
+set_route_record 'block' 'domain:ads.example.com'
+if move_route_record 'direct' 'block'; then
+  fail 'route move overwrote an existing destination rule'
+else
+  move_status=$?
+  [[ "$move_status" == '2' ]] || fail 'existing destination rule returned an unexpected status'
+fi
+
+move_route_record 'direct' 'proxy-upstream'
+
 remove_route_record 'proxy-upstream'
 if grep -q '^proxy-upstream|' "$ROUTES_FILE"; then
   fail 'proxy route was not removed'

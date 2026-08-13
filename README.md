@@ -7,8 +7,8 @@ VLESS + TCP + REALITY + Vision 节点。脚本支持：
 - 常驻交互式主菜单，执行操作后自动回到菜单，只有选择退出才结束；
 - 一键安装中可直接注册并启用 WARP，后续也可单独开关；
 - 代理、出口、分流规则和匹配项均可按编号选择，并可用 `0` 随时返回；
-- 可直接导入 `vless://` TCP + REALITY 分享链接，也可向导添加 SOCKS5/HTTP 代理；
-- 分流同时支持 Geosite、域名、IPv4、IPv6 和 CIDR，匹配项可逐条增删；
+- 可本地导入 `vless://`、`vmess://`、`trojan://` 和 `ss://` 分享链接，也可向导添加 SOCKS5/HTTP 代理；
+- 分流同时支持 Geosite、域名、IPv4、IPv6 和 CIDR，规则可添加、编辑、迁移出口或删除；
 - IPv4 优先或 IPv6 优先（同时应用于直连和 WARP 出口）；
 - 默认使用 Linux 双栈通配地址监听，同一端口可接收 IPv4 和 IPv6 客户端；
 - 选择、查看和更新 Xray Core Release 版本；
@@ -63,7 +63,7 @@ WireGuard 出口，不会改写 VPS 的系统默认路由。一键安装时可�
 
 第三方代理菜单支持：
 
-- 粘贴 `vless://` TCP + REALITY 分享链接；链接片段会作为默认代理名称；
+- 粘贴 VLESS、VMess、Trojan 或 Shadowsocks 分享链接；链接名称会作为默认代理名称；
 - 通过向导添加 SOCKS5 或 HTTP 代理；
 - 按编号查看或删除代理，无须输入完整 `proxy-*` TAG。
 
@@ -73,10 +73,18 @@ WireGuard 出口，不会改写 VPS 的系统默认路由。一键安装时可�
 vless://UUID@203.0.113.20:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.example.com&fp=chrome&pbk=PUBLIC_KEY&sid=SHORT_ID&type=tcp&headerType=none#Tokyo
 ```
 
-脚本只在本机解析链接，不会把节点凭据提交给在线转换服务。当前分享链接导入明确支持
-`type=tcp`、`security=reality`、`encryption=none` 和 `headerType=none`；其他传输或
-安全层会被拒绝。生成的出站会先合入候选配置并执行 Xray 校验，失败时不会启用。
-HTTP 和 SOCKS5 自身不加密，不应直接用于不可信公网。
+脚本只在本机解析链接，不会把节点凭据提交给在线转换服务。当前支持范围为：
+
+- VLESS：TCP + REALITY、`encryption=none`、`headerType=none`，支持 Vision；
+- VMess：版本 2、`alterId=0`、TCP 或 WebSocket，可使用 TLS；
+- Trojan：TCP + TLS；
+- Shadowsocks：SIP002 或旧版完整 Base64 链接，支持 Xray Core 提供的 AEAD/2022 加密方式，
+  暂不支持 SIP003 插件。
+
+不在上述范围内的传输或安全层会被明确拒绝。生成的出站会先合入候选配置并执行 Xray
+校验，失败时不会启用。当前 Xray Core 会对 VMess、Trojan 和 Shadowsocks 输出弃用警告；
+兼容导入不等于推荐新部署，长期使用仍应优先选择 VLESS。HTTP 和 SOCKS5 自身不加密，
+不应直接用于不可信公网。
 
 分流菜单先按编号选择 `direct`、`block`、`warp` 或某个 `proxy-*` 出口，再选择匹配类型：
 
@@ -84,8 +92,10 @@ HTTP 和 SOCKS5 自身不加密，不应直接用于不可信公网。
 - 域名，例如 `chatgpt.com`，同时匹配该域名及其子域名；
 - IP/CIDR，例如 `198.51.100.10`、`203.0.113.0/24` 或 `2001:db8::/32`。
 
-新增匹配项会合并到原规则，不会覆盖已有内容；删除时也可只删除其中一项，不必先复制
-旧规则再重新提交。若出口当前不可用，其规则会保留但不写入活动配置；未命中的流量默认直连。
+“添加规则”会把新匹配项合并到同一出口的现有规则。“编辑规则”可替换全部匹配项、继续
+添加、逐项删除或修改出口；“删除规则”会在确认后删除该出口的整条规则。每次修改都先
+保留旧状态，候选 Xray 配置验证或服务重启失败时自动恢复。若出口当前不可用，其规则会
+保留但不写入活动配置；未命中的流量默认直连。
 
 ## 常用操作
 
