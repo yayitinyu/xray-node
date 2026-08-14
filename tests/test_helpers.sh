@@ -35,9 +35,21 @@ assert_equal 'ForceIPv4v6' "$(warp_strategy)" 'IPv4 WARP preference'
 IP_PREFERENCE=6
 assert_equal 'UseIPv6v4' "$(direct_strategy)" 'IPv6 direct preference'
 assert_equal 'ForceIPv6v4' "$(warp_strategy)" 'IPv6 WARP preference'
+
+DIRECT_STRATEGY=UseIPv4
+assert_equal 'UseIPv4' "$(direct_strategy)" 'explicit UseIPv4 direct strategy'
+DIRECT_STRATEGY=UseIPv6
+assert_equal 'UseIPv6' "$(direct_strategy)" 'explicit UseIPv6 direct strategy'
+DIRECT_STRATEGY=AsIs
+assert_equal 'AsIs' "$(direct_strategy)" 'explicit AsIs direct strategy'
+DIRECT_STRATEGY=''
+
 assert_equal '[2001:db8::1]' "$(url_host '2001:db8::1')" 'IPv6 URI host formatting'
 assert_equal 'v26.7.28' "$(normalize_version '26.7.28' 'unused/repository')" 'version normalization'
 assert_equal 'proxy-tokyo-1' "$(normalize_proxy_tag 'Tokyo 1')" 'proxy tag normalization'
+assert_equal 'proxy-direct-v4' "$(normalize_proxy_tag 'direct-v4')" 'direct-v4 tag normalization'
+assert_equal 'MySocks' "$(proxy_uri_default_name 'socks5://user:pass@127.0.0.1:1080#MySocks')" 'socks URI default name'
+assert_equal 'MyHttp' "$(proxy_uri_default_name 'http://127.0.0.1:8080#MyHttp')" 'http URI default name'
 
 validate_port 443 || fail 'valid port rejected'
 if validate_port 65536; then fail 'invalid port accepted'; fi

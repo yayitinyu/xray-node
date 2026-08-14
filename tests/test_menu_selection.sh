@@ -32,8 +32,16 @@ prompt_value_or_return value '测试值' 'old' <<<'new' >/dev/null
 [[ "$value" == 'new' ]] || fail 'prompt did not update a caller variable named value'
 
 selected=''
-select_outbound_tag selected <<<'4' >/dev/null
+select_outbound_tag selected <<<'6' >/dev/null
 [[ "$selected" == 'proxy-alpha' ]] || fail 'outbound number did not select proxy-alpha'
+
+selected=''
+select_outbound_tag selected <<<'2' >/dev/null
+[[ "$selected" == 'direct-v4' ]] || fail 'outbound number did not select direct-v4'
+
+selected=''
+select_outbound_tag selected <<<'3' >/dev/null
+[[ "$selected" == 'direct-v6' ]] || fail 'outbound number did not select direct-v6'
 
 selected=''
 select_proxy_tag selected <<<'2' >/dev/null

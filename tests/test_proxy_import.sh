@@ -111,7 +111,81 @@ parse_uri_host_port '[2001:db8::1]:8443' parsed_host parsed_port
 [[ "$parsed_host" == '2001:db8::1' && "$parsed_port" == '8443' ]] \
   || { printf 'FAIL: bracketed IPv6 host and port were not parsed\n' >&2; exit 1; }
 
+# SOCKS5 Import Tests
+SOCKS_URI='socks5://testuser:testpass@192.0.2.10:1080#MySocks'
+socks_uri_to_json "$SOCKS_URI" "${TEST_TEMP_DIR}/socks.json" 'proxy-mysocks'
+jq -e '
+  .tag == "proxy-mysocks"
+  and .protocol == "socks"
+  and .settings.servers[0].address == "192.0.2.10"
+  and .settings.servers[0].port == 1080
+  and .settings.servers[0].users[0].user == "testuser"
+  and .settings.servers[0].users[0].pass == "testpass"
+' "${TEST_TEMP_DIR}/socks.json" >/dev/null
+
+SOCKS_NOAUTH='socks5://192.0.2.11:1081#NoAuthSocks'
+socks_uri_to_json "$SOCKS_NOAUTH" "${TEST_TEMP_DIR}/socks-noauth.json" 'proxy-noauth-socks'
+jq -e '
+  .tag == "proxy-noauth-socks"
+  and .protocol == "socks"
+  and .settings.servers[0].address == "192.0.2.11"
+  and .settings.servers[0].port == 1081
+  and (.settings.servers[0].users == null or (.settings.servers[0].users | length) == 0)
+' "${TEST_TEMP_DIR}/socks-noauth.json" >/dev/null
+
+# HTTP & HTTPS Import Tests
+HTTP_URI='http://httpuser:httppass@192.0.2.20:8080#MyHttp'
+http_uri_to_json "$HTTP_URI" "${TEST_TEMP_DIR}/http.json" 'proxy-myhttp'
+jq -e '
+  .tag == "proxy-myhttp"
+  and .protocol == "http"
+  and .settings.servers[0].address == "192.0.2.20"
+  and .settings.servers[0].port == 8080
+  and .settings.servers[0].users[0].user == "httpuser"
+  and .settings.servers[0].users[0].pass == "httppass"
+' "${TEST_TEMP_DIR}/http.json" >/dev/null
+
+HTTPS_URI='https://proxy.example.com:8443#MyHttps'
+http_uri_to_json "$HTTPS_URI" "${TEST_TEMP_DIR}/https.json" 'proxy-myhttps'
+jq -e '
+  .tag == "proxy-myhttps"
+  and .protocol == "http"
+  and .settings.servers[0].address == "proxy.example.com"
+  and .settings.servers[0].port == 8443
+  and .streamSettings.security == "tls"
+  and .streamSettings.tlsSettings.serverName == "proxy.example.com"
+' "${TEST_TEMP_DIR}/https.json" >/dev/null
+
+# VLESS XHTTP Import Test
+VLESS_XHTTP_URI='vless://16274933-9640-45c0-9931-738a88e36f74@23.129.140.173:443?encryption=none&security=reality&sni=www.lovelive-anime.jp&fp=chrome&pbk=yo0dP1GT1EuLkTbGeRzRciMF4JLVREhbMqQuOfoEt3Q&sid=5611b3fe3410f657&type=xhttp&path=%2Fcustom_xhttp&mode=auto#XhttpVless'
+vless_uri_to_json "$VLESS_XHTTP_URI" "${TEST_TEMP_DIR}/vless-xhttp.json" 'proxy-xhttp-vless'
+jq -e '
+  .tag == "proxy-xhttp-vless"
+  and .protocol == "vless"
+  and .streamSettings.network == "xhttp"
+  and .streamSettings.security == "reality"
+  and .streamSettings.xhttpSettings.path == "/custom_xhttp"
+  and .streamSettings.xhttpSettings.mode == "auto"
+' "${TEST_TEMP_DIR}/vless-xhttp.json" >/dev/null
+
+# VMess XHTTP Import Test
+VMESS_XHTTP_JSON='{"v":"2","ps":"XHTTP VMess","add":"vmess.example.com","port":"443","id":"e641f5ad-9397-41e3-bf1a-e8740dfed019","aid":"0","scy":"auto","net":"xhttp","type":"none","path":"/xhttp_path","tls":"tls","sni":"vmess.example.com","fp":"chrome"}'
+VMESS_XHTTP_URI="vmess://$(printf '%s' "$VMESS_XHTTP_JSON" | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+vmess_uri_to_json "$VMESS_XHTTP_URI" "${TEST_TEMP_DIR}/vmess-xhttp.json" 'proxy-vmess-xhttp'
+jq -e '
+  .tag == "proxy-vmess-xhttp"
+  and .protocol == "vmess"
+  and .streamSettings.network == "xhttp"
+  and .streamSettings.xhttpSettings.path == "/xhttp_path"
+' "${TEST_TEMP_DIR}/vmess-xhttp.json" >/dev/null
+
 share_uri_to_json "$VMESS_URI" "${TEST_TEMP_DIR}/dispatch.json" 'proxy-dispatch'
 jq -e '.protocol == "vmess" and .tag == "proxy-dispatch"' "${TEST_TEMP_DIR}/dispatch.json" >/dev/null
+
+share_uri_to_json "$SOCKS_URI" "${TEST_TEMP_DIR}/dispatch-socks.json" 'proxy-dispatch-socks'
+jq -e '.protocol == "socks" and .tag == "proxy-dispatch-socks"' "${TEST_TEMP_DIR}/dispatch-socks.json" >/dev/null
+
+share_uri_to_json "$HTTP_URI" "${TEST_TEMP_DIR}/dispatch-http.json" 'proxy-dispatch-http'
+jq -e '.protocol == "http" and .tag == "proxy-dispatch-http"' "${TEST_TEMP_DIR}/dispatch-http.json" >/dev/null
 
 printf 'Share-link import tests passed.\n'

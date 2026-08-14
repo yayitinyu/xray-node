@@ -56,7 +56,7 @@ printf '1\n3\n1\n0\n' | edit_routing_rule >/dev/null
 grep -qx 'direct|ip:198.51.100.0/24' "$ROUTES_FILE" \
   || fail 'edit-rule workflow did not delete one matcher'
 
-printf '1\n4\n2\n' | edit_routing_rule >/dev/null
+printf '1\n4\n4\n' | edit_routing_rule >/dev/null
 grep -qx 'block|ip:198.51.100.0/24' "$ROUTES_FILE" \
   || fail 'edit-rule workflow did not change the outbound'
 
