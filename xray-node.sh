@@ -4,6 +4,9 @@
 set -Eeuo pipefail
 umask 077
 
+# ==============================================================================
+# 1. Global Constants & Defaults
+# ==============================================================================
 readonly PROGRAM_NAME="${0##*/}"
 readonly STATE_DIR="${XRAY_NODE_STATE_DIR:-/etc/xray-node}"
 readonly STATE_FILE="${STATE_DIR}/state.env"
@@ -17,9 +20,16 @@ readonly ASSET_DIR="${XRAY_ASSET_DIR:-/usr/local/share/xray}"
 readonly XRAY_BIN="${XRAY_BIN:-/usr/local/bin/xray}"
 readonly WGCF_BIN="${WGCF_BIN:-/usr/local/libexec/xray-node/wgcf}"
 readonly SERVICE_FILE="${XRAY_SERVICE_FILE:-/etc/systemd/system/xray.service}"
+
 readonly DEFAULT_SNI="www.lovelive-anime.jp"
 readonly DEFAULT_PORT="443"
+readonly DEFAULT_NETWORK="tcp"
+readonly DEFAULT_XHTTP_PATH="/xhttp"
+readonly DEFAULT_XHTTP_MODE="auto"
 
+# ==============================================================================
+# 2. Runtime State & Variables
+# ==============================================================================
 ACTION="install"
 ACTION_EXPLICIT=0
 NON_INTERACTIVE=0
@@ -30,18 +40,44 @@ CONFIG_OPTION_EXPLICIT=0
 XRAY_VERSION_EXPLICIT=0
 XRAY_VERSION="latest"
 WGCF_VERSION="latest"
+
 PORT=""
 SNI=""
 SERVER_ADDRESS=""
 IP_PREFERENCE=""
+DIRECT_STRATEGY=""
+NETWORK=""
+XHTTP_PATH=""
+XHTTP_MODE=""
 WARP_ENABLED=""
 WARP_GEOSITES=""
 WARP_GEOSITES_EXPLICIT=0
 FIREWALL_MODE=""
+
 WORK_DIR=""
 XRAY_RELEASE_DIR=""
 RESOLVED_XRAY_VERSION=""
 
+# Saved state placeholders
+SAVED_PORT=""
+SAVED_SNI=""
+SAVED_SERVER_ADDRESS=""
+SAVED_IP_PREFERENCE=""
+SAVED_DIRECT_STRATEGY=""
+SAVED_NETWORK=""
+SAVED_XHTTP_PATH=""
+SAVED_XHTTP_MODE=""
+SAVED_WARP_ENABLED=""
+SAVED_WARP_GEOSITES=""
+SAVED_FIREWALL_MODE=""
+SAVED_UUID=""
+SAVED_REALITY_PRIVATE_KEY=""
+SAVED_REALITY_PUBLIC_KEY=""
+SAVED_SHORT_ID=""
+
+# ==============================================================================
+# 3. Logging, Cleanup & Error Handling
+# ==============================================================================
 log() {
   printf '[%s] %s\n' "$1" "$2"
 }
@@ -70,15 +106,16 @@ trap cleanup EXIT
 usage() {
   cat <<'EOF'
 Usage:
-  xray-node.sh [install|configure|update|warp|routing|proxy|status|client|versions|uninstall] [options]
+  xray-node.sh [install|configure|update|geodata|warp|routing|proxy|status|client|versions|uninstall] [options]
 
 Actions:
   install       Install or upgrade Xray, including optional WARP setup.
   configure     Edit individual settings while preserving the node identity.
-  update        Update only Xray Core and geodata.
+  update        Unified Xray Core version manager (view, upgrade, or switch).
+  geodata       Update geoip.dat and geosite.dat from community rulesets.
   warp          Open the independent WARP outbound manager.
-  routing       Manage geosite, domain, and IP routing rules.
-  proxy         Import or manage third-party proxy outbounds.
+  routing       Manage geosite, domain, and IP routing rules (direct-v4/v6/warp/proxy).
+  proxy         Import or manage third-party proxy outbounds (VLESS/VMess/Trojan/SS/SOCKS5/HTTP).
   status        Show the installed version and service status.
   client        Print the VLESS REALITY client URI.
   versions      List recent Xray Core release versions.
@@ -87,11 +124,14 @@ Actions:
 Options:
   --port PORT                 Inbound TCP port (default: 443).
   --sni DOMAIN               REALITY SNI/target (default: www.lovelive-anime.jp).
+  --network tcp|xhttp        Inbound transport network protocol (default: tcp).
+  --xhttp-path PATH          Path for XHTTP transport (default: /xhttp).
+  --xhttp-mode MODE          Mode for XHTTP (auto, stream-up, stream-one, packet-up).
   --server-address HOST      Public IPv4, IPv6, or DNS name used in the client URI.
-  --ip-preference 4|6        Prefer IPv4 or IPv6 for direct and WARP outbounds.
+  --ip-preference 4|6        Prefer IPv4 or IPv6 globally.
+  --direct-strategy STRAT    Direct outbound domainStrategy (UseIPv4, UseIPv6, UseIPv4v6, UseIPv6v4, AsIs).
   --warp on|off              Enable or disable the WARP outbound.
   --warp-geosite LIST        Comma/space separated geosite names routed to WARP.
-                             Both "google" and "geosite:google" are accepted.
   --warp-route LIST          Comma/space separated geosite/domain/IP matchers for WARP.
   --accept-warp-tos          Accept Cloudflare WARP Terms non-interactively.
   --xray-version VERSION     "latest" or a release tag such as v26.7.28.
@@ -104,9 +144,10 @@ Options:
 
 Examples:
   sudo bash xray-node.sh
-  sudo bash xray-node.sh install --warp on --warp-geosite google,netflix \
+  sudo bash xray-node.sh install --warp on --warp-route geosite:google,ip:1.1.1.1/32 \
     --accept-warp-tos --ip-preference 4 --non-interactive
   sudo bash xray-node.sh update --xray-version v26.7.28
+  sudo bash xray-node.sh geodata
   sudo bash xray-node.sh uninstall --yes --non-interactive
 EOF
 }
@@ -118,7 +159,7 @@ need_value() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      install|configure|update|warp|routing|proxy|status|client|versions|uninstall)
+      install|configure|update|geodata|warp|routing|proxy|status|client|versions|uninstall)
         (( ACTION_EXPLICIT == 0 )) || die "only one action may be specified"
         ACTION="$1"
         ACTION_EXPLICIT=1
@@ -135,6 +176,24 @@ parse_args() {
         CONFIG_OPTION_EXPLICIT=1
         shift
         ;;
+      --network)
+        need_value "$@"
+        NETWORK="${2,,}"
+        CONFIG_OPTION_EXPLICIT=1
+        shift
+        ;;
+      --xhttp-path)
+        need_value "$@"
+        XHTTP_PATH="$2"
+        CONFIG_OPTION_EXPLICIT=1
+        shift
+        ;;
+      --xhttp-mode)
+        need_value "$@"
+        XHTTP_MODE="${2,,}"
+        CONFIG_OPTION_EXPLICIT=1
+        shift
+        ;;
       --server-address)
         need_value "$@"
         SERVER_ADDRESS="$2"
@@ -144,6 +203,12 @@ parse_args() {
       --ip-preference)
         need_value "$@"
         IP_PREFERENCE="$2"
+        CONFIG_OPTION_EXPLICIT=1
+        shift
+        ;;
+      --direct-strategy|--direct-preference)
+        need_value "$@"
+        DIRECT_STRATEGY="$2"
         CONFIG_OPTION_EXPLICIT=1
         shift
         ;;
@@ -209,6 +274,9 @@ parse_args() {
   done
 }
 
+# ==============================================================================
+# 4. System & Dependency Requirements
+# ==============================================================================
 require_root() {
   [[ "$(id -u)" -eq 0 ]] || die "run this action as root (for example: sudo bash $PROGRAM_NAME)"
 }
@@ -259,6 +327,9 @@ install_dependencies() {
   done
 }
 
+# ==============================================================================
+# 5. Remote Downloads & Version Resolution
+# ==============================================================================
 curl_download() {
   local url="$1"
   local output="$2"
@@ -392,11 +463,43 @@ download_wgcf() {
   install -m 0755 "$binary" "$WGCF_BIN"
 }
 
+download_geofiles() {
+  local target_dir="$1"
+  mkdir -p "$target_dir"
+  local base_url="https://github.com/LoyalSoldier/v2ray-rules-dat/releases/latest/download"
+  local geoip="${target_dir}/geoip.dat"
+  local geoip_sha="${target_dir}/geoip.dat.sha256sum"
+  local geosite="${target_dir}/geosite.dat"
+  local geosite_sha="${target_dir}/geosite.dat.sha256sum"
+
+  info "Downloading latest GeoFiles from LoyalSoldier/v2ray-rules-dat"
+  curl_download "${base_url}/geoip.dat" "$geoip"
+  curl_download "${base_url}/geoip.dat.sha256sum" "$geoip_sha"
+  curl_download "${base_url}/geosite.dat" "$geosite"
+  curl_download "${base_url}/geosite.dat.sha256sum" "$geosite_sha"
+
+  local expected_geoip actual_geoip expected_geosite actual_geosite
+  expected_geoip="$(awk '{print $1; exit}' "$geoip_sha" | tr -d '\r')"
+  actual_geoip="$(sha256sum "$geoip" | awk '{print $1}')"
+  [[ -n "$expected_geoip" && "$actual_geoip" == "$expected_geoip" ]] || die "geoip.dat SHA-256 verification failed"
+
+  expected_geosite="$(awk '{print $1; exit}' "$geosite_sha" | tr -d '\r')"
+  actual_geosite="$(sha256sum "$geosite" | awk '{print $1}')"
+  [[ -n "$expected_geosite" && "$actual_geosite" == "$expected_geosite" ]] || die "geosite.dat SHA-256 verification failed"
+}
+
+# ==============================================================================
+# 6. State Management & Migration
+# ==============================================================================
 load_state() {
   SAVED_PORT=""
   SAVED_SNI=""
   SAVED_SERVER_ADDRESS=""
   SAVED_IP_PREFERENCE=""
+  SAVED_DIRECT_STRATEGY=""
+  SAVED_NETWORK=""
+  SAVED_XHTTP_PATH=""
+  SAVED_XHTTP_MODE=""
   SAVED_WARP_ENABLED=""
   SAVED_WARP_GEOSITES=""
   SAVED_FIREWALL_MODE=""
@@ -411,7 +514,6 @@ load_state() {
   mode="$(stat -c '%a' "$STATE_FILE")"
   [[ "$owner" == "0" ]] || die "refusing to load state not owned by root: $STATE_FILE"
   (( (8#$mode & 0077) == 0 )) || die "state file must not be accessible by non-root users: $STATE_FILE"
-  # The file is written by save_state with shell-escaped values and is root-only.
   # shellcheck source=/dev/null
   source "$STATE_FILE"
 }
@@ -424,6 +526,10 @@ save_state() {
     printf 'SAVED_SNI=%q\n' "$SNI"
     printf 'SAVED_SERVER_ADDRESS=%q\n' "$SERVER_ADDRESS"
     printf 'SAVED_IP_PREFERENCE=%q\n' "$IP_PREFERENCE"
+    printf 'SAVED_DIRECT_STRATEGY=%q\n' "$DIRECT_STRATEGY"
+    printf 'SAVED_NETWORK=%q\n' "$NETWORK"
+    printf 'SAVED_XHTTP_PATH=%q\n' "$XHTTP_PATH"
+    printf 'SAVED_XHTTP_MODE=%q\n' "$XHTTP_MODE"
     printf 'SAVED_WARP_ENABLED=%q\n' "$WARP_ENABLED"
     printf 'SAVED_WARP_GEOSITES=%q\n' "$WARP_GEOSITES"
     printf 'SAVED_FIREWALL_MODE=%q\n' "$FIREWALL_MODE"
@@ -516,6 +622,60 @@ EOF
   done
 }
 
+select_direct_strategy() {
+  local variable_name="$1"
+  local current_value="${2:-}"
+  local default_choice=1 choice
+  case "${current_value,,}" in
+    useipv6v4|6v4) default_choice=2 ;;
+    useipv4|4|4only) default_choice=3 ;;
+    useipv6|6|6only) default_choice=4 ;;
+    asis) default_choice=5 ;;
+    *) default_choice=1 ;;
+  esac
+  while true; do
+    cat <<'EOF'
+  1) IPv4 优先 (UseIPv4v6)
+  2) IPv6 优先 (UseIPv6v4)
+  3) 仅 IPv4 直连出口 (UseIPv4)
+  4) 仅 IPv6 直连出口 (UseIPv6)
+  5) 跟随系统 DNS 解析 (AsIs)
+  0) 返回
+EOF
+    read -r -p "请选择 Direct 出口策略 [${default_choice}]：" choice || return 1
+    case "${choice:-$default_choice}" in
+      1) printf -v "$variable_name" '%s' 'UseIPv4v6'; return 0 ;;
+      2) printf -v "$variable_name" '%s' 'UseIPv6v4'; return 0 ;;
+      3) printf -v "$variable_name" '%s' 'UseIPv4'; return 0 ;;
+      4) printf -v "$variable_name" '%s' 'UseIPv6'; return 0 ;;
+      5) printf -v "$variable_name" '%s' 'AsIs'; return 0 ;;
+      0) return 1 ;;
+      *) warn "无效选项" ;;
+    esac
+  done
+}
+
+select_transport_network() {
+  local variable_name="$1"
+  local current_value="${2:-tcp}"
+  local default_choice=1 choice
+  [[ "${current_value,,}" == "xhttp" ]] && default_choice=2
+  while true; do
+    cat <<'EOF'
+  1) TCP (VLESS + REALITY + XTLS Vision) [默认/推荐]
+  2) XHTTP (VLESS + REALITY + SplitHTTP)
+  0) 返回
+EOF
+    read -r -p "请选择传输协议 [${default_choice}]：" choice || return 1
+    case "${choice:-$default_choice}" in
+      1) printf -v "$variable_name" '%s' 'tcp'; return 0 ;;
+      2) printf -v "$variable_name" '%s' 'xhttp'; return 0 ;;
+      0) return 1 ;;
+      *) warn "无效选项" ;;
+    esac
+  done
+}
+
 select_firewall_mode() {
   local variable_name="$1"
   local current_value="$2"
@@ -554,6 +714,10 @@ apply_saved_defaults() {
   SNI="${SNI:-${SAVED_SNI:-$DEFAULT_SNI}}"
   SERVER_ADDRESS="${SERVER_ADDRESS:-${SAVED_SERVER_ADDRESS:-}}"
   IP_PREFERENCE="${IP_PREFERENCE:-${SAVED_IP_PREFERENCE:-4}}"
+  DIRECT_STRATEGY="${DIRECT_STRATEGY:-${SAVED_DIRECT_STRATEGY:-}}"
+  NETWORK="${NETWORK:-${SAVED_NETWORK:-$DEFAULT_NETWORK}}"
+  XHTTP_PATH="${XHTTP_PATH:-${SAVED_XHTTP_PATH:-$DEFAULT_XHTTP_PATH}}"
+  XHTTP_MODE="${XHTTP_MODE:-${SAVED_XHTTP_MODE:-$DEFAULT_XHTTP_MODE}}"
   WARP_ENABLED="${WARP_ENABLED:-${SAVED_WARP_ENABLED:-off}}"
   WARP_GEOSITES="${WARP_GEOSITES:-${saved_warp_route:-${SAVED_WARP_GEOSITES:-geosite:google}}}"
   FIREWALL_MODE="${FIREWALL_MODE:-${SAVED_FIREWALL_MODE:-auto}}"
@@ -567,6 +731,10 @@ apply_defaults_and_prompt() {
   printf '\n一键安装设置（每一步都可输入 0 返回）\n'
   prompt_value_or_return PORT '入站 TCP 端口' "$PORT" || return 1
   prompt_value_or_return SNI 'REALITY SNI 域名' "$SNI" || return 1
+  select_transport_network NETWORK "$NETWORK" || return 1
+  if [[ "$NETWORK" == "xhttp" ]]; then
+    prompt_value_or_return XHTTP_PATH 'XHTTP 路径' "$XHTTP_PATH" || return 1
+  fi
   select_ip_preference IP_PREFERENCE "$IP_PREFERENCE" || return 1
   select_firewall_mode FIREWALL_MODE "$FIREWALL_MODE" || return 1
   prompt_yes_no_or_return WARP_ENABLED '同时安装并启用 WARP 出口？' "$WARP_ENABLED" || return 1
@@ -579,6 +747,9 @@ apply_defaults_and_prompt() {
   prompt_value_or_return SERVER_ADDRESS '客户端链接使用的公网 IP/域名（留空自动检测）' "$SERVER_ADDRESS" || return 1
 }
 
+# ==============================================================================
+# 7. Validation Helpers
+# ==============================================================================
 validate_port() {
   [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
 }
@@ -590,6 +761,7 @@ validate_hostname() {
   [[ "$hostname" == *.* ]] || return 1
   [[ "$hostname" != *..* ]] || return 1
   local label
+  local -a labels=()
   IFS='.' read -r -a labels <<<"$hostname"
   for label in "${labels[@]}"; do
     (( ${#label} <= 63 )) || return 1
@@ -733,7 +905,6 @@ normalize_route_matcher() {
       if validate_ip_or_cidr "$token"; then
         printf 'ip:%s\n' "$token"
       else
-        # Bare values remain geosite names for compatibility with --warp-geosite.
         [[ "$token" =~ ^[a-z0-9][a-z0-9._@!-]*$ ]] || return 1
         printf 'geosite:%s\n' "$token"
       fi
@@ -786,9 +957,37 @@ normalize_matchers_for_type() {
 }
 
 validate_outbound_tag() {
-  [[ "$1" =~ ^(direct|block|warp|proxy-[a-z0-9][a-z0-9-]{0,31})$ ]]
+  [[ "$1" =~ ^(direct|direct-v4|direct-v6|block|warp|proxy-[a-z0-9][a-z0-9-]{0,31})$ ]]
 }
 
+validate_settings() {
+  validate_port "$PORT" || die "port must be an integer from 1 to 65535"
+  PORT="$((10#$PORT))"
+  validate_hostname "$SNI" || die "SNI must be a valid DNS hostname (use punycode for IDNs)"
+  [[ "$IP_PREFERENCE" == "4" || "$IP_PREFERENCE" == "6" ]] \
+    || die "IP preference must be 4 or 6"
+  [[ "$NETWORK" == "tcp" || "$NETWORK" == "xhttp" ]] \
+    || die "network must be tcp or xhttp"
+  if [[ "$NETWORK" == "xhttp" ]]; then
+    [[ "$XHTTP_PATH" == /* ]] || die "XHTTP path must start with /"
+    [[ "$XHTTP_MODE" =~ ^(auto|stream-up|stream-one|packet-up)$ ]] \
+      || die "invalid XHTTP mode: $XHTTP_MODE"
+  fi
+  [[ "$WARP_ENABLED" == "on" || "$WARP_ENABLED" == "off" ]] \
+    || die "--warp must be on or off"
+  [[ "$FIREWALL_MODE" =~ ^(auto|ufw|firewalld|iptables|none)$ ]] \
+    || die "invalid firewall mode: $FIREWALL_MODE"
+  if [[ "$WARP_ENABLED" == "on" ]]; then
+    WARP_GEOSITES="$(normalize_route_matchers "$WARP_GEOSITES")"
+  fi
+  if [[ -n "$SERVER_ADDRESS" ]]; then
+    validate_server_address "$SERVER_ADDRESS" || die "invalid server address: $SERVER_ADDRESS"
+  fi
+}
+
+# ==============================================================================
+# 8. Routing Record & Outbound Management
+# ==============================================================================
 ensure_managed_state() {
   install -d -m 0700 "$STATE_DIR" "$PROXY_DIR"
   if [[ ! -f "$ROUTES_FILE" ]]; then
@@ -843,6 +1042,7 @@ remove_route_matcher() {
   local existing token result=''
   existing="$(route_record_matchers "$outbound_tag")" || return 1
   removed="$(normalize_route_matcher "$removed")" || return 1
+  local -a tokens=()
   IFS=',' read -r -a tokens <<<"$existing"
   for token in "${tokens[@]}"; do
     [[ "$token" == "$removed" ]] && continue
@@ -867,29 +1067,11 @@ remove_route_record() {
 outbound_available() {
   local tag="$1"
   case "$tag" in
-    direct|block) return 0 ;;
+    direct|direct-v4|direct-v6|block) return 0 ;;
     warp) [[ "$WARP_ENABLED" == "on" && -s "${WARP_DIR}/wgcf-profile.conf" ]] ;;
     proxy-*) [[ -s "${PROXY_DIR}/${tag}.json" ]] ;;
     *) return 1 ;;
   esac
-}
-
-validate_settings() {
-  validate_port "$PORT" || die "port must be an integer from 1 to 65535"
-  PORT="$((10#$PORT))"
-  validate_hostname "$SNI" || die "SNI must be a valid DNS hostname (use punycode for IDNs)"
-  [[ "$IP_PREFERENCE" == "4" || "$IP_PREFERENCE" == "6" ]] \
-    || die "IP preference must be 4 or 6"
-  [[ "$WARP_ENABLED" == "on" || "$WARP_ENABLED" == "off" ]] \
-    || die "--warp must be on or off"
-  [[ "$FIREWALL_MODE" =~ ^(auto|ufw|firewalld|iptables|none)$ ]] \
-    || die "invalid firewall mode: $FIREWALL_MODE"
-  if [[ "$WARP_ENABLED" == "on" ]]; then
-    WARP_GEOSITES="$(normalize_route_matchers "$WARP_GEOSITES")"
-  fi
-  if [[ -n "$SERVER_ADDRESS" ]]; then
-    validate_server_address "$SERVER_ADDRESS" || die "invalid server address: $SERVER_ADDRESS"
-  fi
 }
 
 detect_public_address() {
@@ -910,7 +1092,22 @@ detect_public_address() {
 }
 
 direct_strategy() {
-  if [[ "$IP_PREFERENCE" == "6" ]]; then
+  if [[ -n "${DIRECT_STRATEGY:-}" ]]; then
+    case "${DIRECT_STRATEGY,,}" in
+      4|ipv4|useipv4|4only) printf 'UseIPv4\n' ;;
+      6|ipv6|useipv6|6only) printf 'UseIPv6\n' ;;
+      useipv4v6|4v6) printf 'UseIPv4v6\n' ;;
+      useipv6v4|6v4) printf 'UseIPv6v4\n' ;;
+      asis) printf 'AsIs\n' ;;
+      *)
+        if [[ "$IP_PREFERENCE" == "6" ]]; then
+          printf 'UseIPv6v4\n'
+        else
+          printf 'UseIPv4v6\n'
+        fi
+        ;;
+    esac
+  elif [[ "$IP_PREFERENCE" == "6" ]]; then
     printf 'UseIPv6v4\n'
   else
     printf 'UseIPv4v6\n'
@@ -1019,6 +1216,7 @@ profile_value() {
 json_route_domain_array() {
   local matchers="$1"
   local token result='' first=1
+  local -a tokens=()
   IFS=',' read -r -a tokens <<<"$matchers"
   for token in "${tokens[@]}"; do
     case "$token" in
@@ -1035,6 +1233,7 @@ json_route_domain_array() {
 json_route_ip_array() {
   local matchers="$1"
   local token value result='' first=1
+  local -a tokens=()
   IFS=',' read -r -a tokens <<<"$matchers"
   for token in "${tokens[@]}"; do
     case "$token" in
@@ -1063,6 +1262,7 @@ json_warp_outbound() {
   [[ "$endpoint" =~ ^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[0-9]+$ ]] \
     || die "invalid WARP endpoint"
 
+  local -a addresses=()
   IFS=',' read -r -a addresses <<<"$address_line"
   for address in "${addresses[@]}"; do
     address="${address//[[:space:]]/}"
@@ -1137,6 +1337,669 @@ json_managed_route_rules() {
   done <"$ROUTES_FILE"
 }
 
+# ==============================================================================
+# 9. Share Link Parsers & Proxy Generators
+# ==============================================================================
+normalize_proxy_tag() {
+  local name="${1,,}"
+  name="$(sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-+/-/g' <<<"$name")"
+  [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] \
+    || { warn "代理名称转换后须为 1-32 位小写字母、数字或连字符"; return 1; }
+  printf 'proxy-%s\n' "$name"
+}
+
+url_decode() {
+  local encoded="$1"
+  local decoded='' character hex byte index
+  for ((index = 0; index < ${#encoded}; index++)); do
+    character="${encoded:index:1}"
+    if [[ "$character" == '%' ]]; then
+      (( index + 2 < ${#encoded} )) || return 1
+      hex="${encoded:index+1:2}"
+      [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ && "$hex" != '00' ]] || return 1
+      printf -v byte '%b' "\\x${hex}"
+      decoded+="$byte"
+      ((index += 2))
+    else
+      decoded+="$character"
+    fi
+  done
+  [[ "$decoded" != *$'\r'* && "$decoded" != *$'\n'* ]] || return 1
+  printf '%s\n' "$decoded"
+}
+
+base64_decode() {
+  local encoded="$1"
+  [[ -n "$encoded" && "$encoded" != *$'\r'* && "$encoded" != *$'\n'* ]] || return 1
+  [[ "$encoded" =~ ^[A-Za-z0-9+/_-]*={0,2}$ ]] || return 1
+
+  local normalized="${encoded//-/+}"
+  normalized="${normalized//_/\/}"
+  normalized="${normalized%%=*}"
+  case $((${#normalized} % 4)) in
+    0) ;;
+    2) normalized+='==' ;;
+    3) normalized+='=' ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "$normalized" | openssl base64 -d -A 2>/dev/null
+}
+
+share_uri_fragment_name() {
+  local uri="$1"
+  local fallback="$2"
+  local fragment="$fallback"
+  if [[ "$uri" == *'#'* && -n "${uri#*#}" ]]; then
+    fragment="$(url_decode "${uri#*#}")" || fragment="$fallback"
+  fi
+  if ! normalize_proxy_tag "$fragment" >/dev/null 2>&1; then
+    fragment="$fallback"
+  fi
+  printf '%s\n' "$fragment"
+}
+
+vless_uri_default_name() {
+  share_uri_fragment_name "$1" vless
+}
+
+vmess_uri_default_name() {
+  local uri="$1"
+  local encoded decoded name='vmess'
+  encoded="${uri#vmess://}"
+  encoded="${encoded%%#*}"
+  if decoded="$(base64_decode "$encoded")"; then
+    name="$(jq -r 'if type == "object" then (.ps // "vmess") else "vmess" end' <<<"$decoded" 2>/dev/null || printf vmess)"
+  fi
+  if ! normalize_proxy_tag "$name" >/dev/null 2>&1; then
+    name='vmess'
+  fi
+  printf '%s\n' "$name"
+}
+
+proxy_uri_default_name() {
+  case "$1" in
+    vless://*) vless_uri_default_name "$1" ;;
+    vmess://*) vmess_uri_default_name "$1" ;;
+    trojan://*) share_uri_fragment_name "$1" trojan ;;
+    ss://*) share_uri_fragment_name "$1" shadowsocks ;;
+    socks://*|socks5://*) share_uri_fragment_name "$1" socks ;;
+    http://*|https://*) share_uri_fragment_name "$1" http ;;
+    *) printf 'proxy\n' ;;
+  esac
+}
+
+parse_uri_host_port() {
+  local __puhp_authority="${1%/}"
+  local __puhp_host_var="$2"
+  local __puhp_port_var="$3"
+  local __puhp_host __puhp_port __puhp_suffix
+  if [[ "$__puhp_authority" == \[* ]]; then
+    [[ "$__puhp_authority" == *']:'* ]] || return 1
+    __puhp_host="${__puhp_authority#\[}"
+    __puhp_host="${__puhp_host%%\]*}"
+    __puhp_suffix="${__puhp_authority#*\]}"
+    __puhp_port="${__puhp_suffix#:}"
+  else
+    [[ "$__puhp_authority" == *:* ]] || return 1
+    __puhp_host="${__puhp_authority%:*}"
+    __puhp_port="${__puhp_authority##*:}"
+    [[ "$__puhp_host" != *:* ]] || return 1
+  fi
+  validate_server_address "$__puhp_host" || return 1
+  validate_port "$__puhp_port" || return 1
+  printf -v "$__puhp_host_var" '%s' "$__puhp_host"
+  printf -v "$__puhp_port_var" '%s' "$((10#$__puhp_port))"
+}
+
+parse_socks_or_http_uri() {
+  local __psoh_uri="$1"
+  local __psoh_user_var="$2"
+  local __psoh_pass_var="$3"
+  local __psoh_host_var="$4"
+  local __psoh_port_var="$5"
+  local __psoh_remainder __psoh_userinfo='' __psoh_host_port='' __psoh_user='' __psoh_pass='' __psoh_host='' __psoh_port=''
+
+  __psoh_remainder="${__psoh_uri#*://}"
+  __psoh_remainder="${__psoh_remainder%%#*}"
+  __psoh_remainder="${__psoh_remainder%%\?*}"
+  __psoh_remainder="${__psoh_remainder%/}"
+
+  if [[ "$__psoh_remainder" != *@* && "$__psoh_remainder" != *:* && ! "$__psoh_remainder" =~ ^\[.*\] ]]; then
+    local __psoh_decoded
+    if __psoh_decoded="$(base64_decode "$__psoh_remainder")" && [[ "$__psoh_decoded" == *:* ]]; then
+      __psoh_remainder="$__psoh_decoded"
+    fi
+  fi
+
+  if [[ "$__psoh_remainder" == *@* ]]; then
+    __psoh_userinfo="${__psoh_remainder%%@*}"
+    __psoh_host_port="${__psoh_remainder#*@}"
+    if [[ "$__psoh_userinfo" == *:* ]]; then
+      __psoh_user="$(url_decode "${__psoh_userinfo%%:*}")" || return 1
+      __psoh_pass="$(url_decode "${__psoh_userinfo#*:}")" || return 1
+    else
+      local __psoh_decoded_creds
+      if __psoh_decoded_creds="$(base64_decode "$__psoh_userinfo")" && [[ "$__psoh_decoded_creds" == *:* ]]; then
+        __psoh_user="${__psoh_decoded_creds%%:*}"
+        __psoh_pass="${__psoh_decoded_creds#*:}"
+      else
+        __psoh_user="$(url_decode "$__psoh_userinfo")" || return 1
+      fi
+    fi
+  else
+    __psoh_host_port="$__psoh_remainder"
+  fi
+
+  parse_uri_host_port "$__psoh_host_port" __psoh_host __psoh_port || return 1
+  printf -v "$__psoh_user_var" '%s' "$__psoh_user"
+  printf -v "$__psoh_pass_var" '%s' "$__psoh_pass"
+  printf -v "$__psoh_host_var" '%s' "$__psoh_host"
+  printf -v "$__psoh_port_var" '%s' "$__psoh_port"
+}
+
+socks_uri_to_json() {
+  local uri="$1"
+  local candidate="$2"
+  local tag="$3"
+  [[ "$uri" =~ ^(socks5|socks):// ]] || { warn "仅支持 socks:// 或 socks5:// 分享链接"; return 1; }
+  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "SOCKS 链接不能包含换行"; return 1; }
+
+  local user pass host port
+  parse_socks_or_http_uri "$uri" user pass host port || { warn "SOCKS 链接格式无效"; return 1; }
+
+  jq -n -c --arg tag "$tag" --arg address "$host" --argjson port "$port" \
+    --arg user "$user" --arg pass "$pass" '
+      {
+        tag: $tag,
+        protocol: "socks",
+        settings: {
+          servers: [
+            ({address: $address, port: $port}
+              + if $user == "" then {} else {users: [{user: $user, pass: $pass}]} end)
+          ]
+        }
+      }
+    ' >"$candidate"
+}
+
+http_uri_to_json() {
+  local uri="$1"
+  local candidate="$2"
+  local tag="$3"
+  [[ "$uri" =~ ^(http|https):// ]] || { warn "仅支持 http:// 或 https:// 分享链接"; return 1; }
+  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "HTTP 链接不能包含换行"; return 1; }
+
+  local is_tls=0
+  [[ "$uri" == https://* ]] && is_tls=1
+
+  local user pass host port
+  parse_socks_or_http_uri "$uri" user pass host port || { warn "HTTP 代理链接格式无效"; return 1; }
+
+  jq -n -c --arg tag "$tag" --arg address "$host" --argjson port "$port" \
+    --arg user "$user" --arg pass "$pass" --argjson is_tls "$is_tls" '
+      {
+        tag: $tag,
+        protocol: "http",
+        settings: {
+          servers: [
+            ({address: $address, port: $port}
+              + if $user == "" then {} else {users: [{user: $user, pass: $pass}]} end)
+          ]
+        }
+      }
+      + if $is_tls == 1 then {
+          streamSettings: {
+            security: "tls",
+            tlsSettings: {
+              serverName: $address
+            }
+          }
+        } else {} end
+    ' >"$candidate"
+}
+
+vless_uri_to_json() {
+  local uri="$1"
+  local candidate="$2"
+  local tag="$3"
+  [[ "$uri" == vless://* ]] || { warn "仅支持 vless:// 分享链接"; return 1; }
+  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] \
+    || { warn "VLESS 链接不能包含换行"; return 1; }
+
+  local remainder="${uri#vless://}"
+  remainder="${remainder%%#*}"
+  [[ "$remainder" == *'?'* ]] || { warn "VLESS 链接缺少参数"; return 1; }
+  local authority="${remainder%%\?*}"
+  local query="${remainder#*\?}"
+  authority="${authority%/}"
+  [[ "$authority" == *@* && "${authority#*@}" != *@* ]] \
+    || { warn "VLESS 链接的用户或服务器格式无效"; return 1; }
+
+  local user_raw="${authority%%@*}"
+  local host_port="${authority#*@}"
+  local user_id host port suffix
+  user_id="$(url_decode "$user_raw")" || { warn "VLESS 用户 ID 编码无效"; return 1; }
+  if [[ "$host_port" == \[* ]]; then
+    [[ "$host_port" == *']:'* ]] || { warn "IPv6 服务器必须使用 [地址]:端口"; return 1; }
+    host="${host_port#\[}"
+    host="${host%%\]*}"
+    suffix="${host_port#*\]}"
+    port="${suffix#:}"
+  else
+    [[ "$host_port" == *:* ]] || { warn "VLESS 链接缺少服务器端口"; return 1; }
+    host="${host_port%:*}"
+    port="${host_port##*:}"
+    [[ "$host" != *:* ]] || { warn "IPv6 服务器地址必须放在方括号中"; return 1; }
+  fi
+
+  [[ "$user_id" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] \
+    || { warn "VLESS 用户 ID 必须是 UUID"; return 1; }
+  validate_server_address "$host" || { warn "VLESS 服务器地址无效"; return 1; }
+  validate_port "$port" || { warn "VLESS 服务器端口无效"; return 1; }
+  port="$((10#$port))"
+
+  local pair raw_key raw_value key value
+  local -a pairs=()
+  local -A parameters=()
+  IFS='&' read -r -a pairs <<<"$query"
+  for pair in "${pairs[@]}"; do
+    [[ "$pair" == *=* ]] || { warn "VLESS 参数格式无效"; return 1; }
+    raw_key="${pair%%=*}"
+    raw_value="${pair#*=}"
+    key="$(url_decode "$raw_key")" || { warn "VLESS 参数名称编码无效"; return 1; }
+    value="$(url_decode "$raw_value")" || { warn "VLESS 参数值编码无效"; return 1; }
+    key="${key,,}"
+    [[ -z "${parameters[$key]+present}" ]] \
+      || { warn "VLESS 参数重复：$key"; return 1; }
+    parameters[$key]="$value"
+  done
+
+  local encryption="${parameters[encryption]:-none}"
+  local flow="${parameters[flow]:-}"
+  local security="${parameters[security]:-none}"
+  local network="${parameters[type]:-tcp}"
+  local header_type="${parameters[headertype]:-none}"
+  local server_name="${parameters[sni]:-}"
+  local fingerprint="${parameters[fp]:-chrome}"
+  local public_key="${parameters[pbk]:-}"
+  local short_id="${parameters[sid]:-}"
+  local spider_x="${parameters[spx]:-/}"
+  local xhttp_path="${parameters[path]:-/}"
+  local xhttp_mode="${parameters[mode]:-auto}"
+  local xhttp_host="${parameters[host]:-}"
+  local spider_path
+
+  [[ "${encryption,,}" == 'none' ]] || { warn "仅支持 encryption=none 的 VLESS 节点"; return 1; }
+  [[ -z "$flow" || "$flow" == 'xtls-rprx-vision' ]] \
+    || { warn "不支持的 VLESS flow：$flow"; return 1; }
+  [[ "${security,,}" == 'reality' ]] \
+    || { warn "仅支持 security=reality 的 VLESS 链接"; return 1; }
+
+  network="${network,,}"
+  if [[ "$network" == "splithttp" || "$network" == "xhttp" ]]; then
+    network="xhttp"
+    [[ "$xhttp_path" == /* ]] || { warn "VLESS XHTTP path 必须以 / 开头"; return 1; }
+    xhttp_path="${xhttp_path#/}"
+  elif [[ "$network" == "tcp" && "${header_type,,}" == 'none' ]]; then
+    :
+  else
+    warn "当前仅支持 TCP 或 XHTTP 传输的 VLESS 节点"
+    return 1
+  fi
+
+  validate_hostname "$server_name" || { warn "VLESS SNI 无效"; return 1; }
+  [[ "$fingerprint" =~ ^[A-Za-z0-9._-]+$ ]] || { warn "VLESS 指纹参数无效"; return 1; }
+
+  if [[ "${security,,}" == "reality" ]]; then
+    [[ "$public_key" =~ ^[A-Za-z0-9_-]{43}$ ]] || { warn "VLESS REALITY 公钥无效"; return 1; }
+    [[ "$short_id" =~ ^([0-9A-Fa-f]{2}){0,8}$ ]] || { warn "VLESS REALITY short ID 无效"; return 1; }
+    [[ "$spider_x" == /* && ${#spider_x} -le 2048 ]] || { warn "VLESS REALITY spiderX 无效"; return 1; }
+    spider_path="${spider_x#/}"
+  fi
+
+  jq -n -c --arg tag "$tag" --arg address "$host" --argjson port "$port" \
+    --arg id "$user_id" --arg flow "$flow" --arg server_name "$server_name" \
+    --arg fingerprint "${fingerprint,,}" --arg public_key "$public_key" \
+    --arg short_id "${short_id,,}" --arg spider_path "${spider_path:-}" \
+    --arg network "$network" --arg security "${security,,}" \
+    --arg xpath "$xhttp_path" --arg xmode "$xhttp_mode" --arg xhost "$xhttp_host" '
+      {
+        tag: $tag,
+        protocol: "vless",
+        settings: {
+          vnext: [{
+            address: $address,
+            port: $port,
+            users: [({id: $id, encryption: "none"}
+              + (if $network == "tcp" and $flow != "" then {flow: $flow} else {} end))]
+          }]
+        },
+        streamSettings: (
+          {
+            network: $network,
+            security: $security
+          }
+          + (if $security == "reality" then {
+              realitySettings: {
+                fingerprint: $fingerprint,
+                serverName: $server_name,
+                publicKey: $public_key,
+                shortId: $short_id,
+                spiderX: ("/" + $spider_path)
+              }
+            } else {
+              tlsSettings: {
+                serverName: $server_name,
+                fingerprint: $fingerprint
+              }
+            } end)
+          + (if $network == "tcp" then {
+              tcpSettings: {header: {type: "none"}}
+            } elif $network == "xhttp" then {
+              xhttpSettings: ({path: ("/" + $xpath), mode: $xmode}
+                + (if $xhost == "" then {} else {host: $xhost} end))
+            } else {} end)
+        )
+      }
+    ' >"$candidate"
+}
+
+vmess_uri_to_json() {
+  local uri="$1"
+  local candidate="$2"
+  local tag="$3"
+  [[ "$uri" == vmess://* ]] || { warn "VMess 链接必须以 vmess:// 开头"; return 1; }
+  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "VMess 链接不能包含换行"; return 1; }
+
+  local encoded="${uri#vmess://}"
+  encoded="${encoded%%#*}"
+  local decoded
+  decoded="$(base64_decode "$encoded")" || { warn "VMess 链接的 Base64 编码无效"; return 1; }
+  jq -e 'type == "object"' <<<"$decoded" >/dev/null 2>&1 \
+    || { warn "VMess 链接内容不是有效 JSON"; return 1; }
+
+  local version address port user_id alter_id security network transport_security server_name path_value host_header header_type fingerprint
+  version="$(jq -r '.v // "2" | tostring' <<<"$decoded")"
+  address="$(jq -r '.add // empty | tostring' <<<"$decoded")"
+  port="$(jq -r '.port // empty | tostring' <<<"$decoded")"
+  user_id="$(jq -r '.id // empty | tostring' <<<"$decoded")"
+  alter_id="$(jq -r '.aid // "0" | tostring' <<<"$decoded")"
+  security="$(jq -r '.scy // "auto" | tostring | ascii_downcase' <<<"$decoded")"
+  network="$(jq -r '.net // "tcp" | tostring | ascii_downcase' <<<"$decoded")"
+  transport_security="$(jq -r '.tls // "none" | tostring | ascii_downcase' <<<"$decoded")"
+  server_name="$(jq -r '.sni // empty | tostring' <<<"$decoded")"
+  path_value="$(jq -r '.path // "/" | tostring' <<<"$decoded")"
+  host_header="$(jq -r '.host // empty | tostring' <<<"$decoded")"
+  header_type="$(jq -r '.type // "none" | tostring | ascii_downcase' <<<"$decoded")"
+  fingerprint="$(jq -r '.fp // empty | tostring | ascii_downcase' <<<"$decoded")"
+
+  [[ "$version" == '2' ]] || { warn "仅支持 VMess 分享链接版本 2"; return 1; }
+  validate_server_address "$address" || { warn "VMess 服务器地址无效"; return 1; }
+  validate_port "$port" || { warn "VMess 服务器端口无效"; return 1; }
+  port="$((10#$port))"
+  [[ "$user_id" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] \
+    || { warn "VMess 用户 ID 必须是 UUID"; return 1; }
+  [[ "$alter_id" == '0' ]] \
+    || { warn "当前 Xray 仅支持 alterId=0 的 VMess 节点"; return 1; }
+  [[ "$security" =~ ^(auto|aes-128-gcm|chacha20-poly1305)$ ]] \
+    || { warn "不支持的 VMess 加密方式：$security"; return 1; }
+  [[ "$network" == 'tcp' || "$network" == 'ws' || "$network" == 'xhttp' || "$network" == 'splithttp' ]] \
+    || { warn "当前 VMess 导入支持 TCP、WebSocket 或 XHTTP 传输"; return 1; }
+  [[ -z "$header_type" || "$header_type" == 'none' ]] \
+    || { warn "当前 VMess 导入不支持 HTTP 伪装头"; return 1; }
+  [[ "$transport_security" == 'none' || "$transport_security" == 'tls' ]] \
+    || { warn "当前 VMess 导入仅支持无传输安全或 TLS"; return 1; }
+  [[ "$path_value" == /* && ${#path_value} -le 2048 ]] || { warn "VMess 传输路径无效"; return 1; }
+  path_value="${path_value#/}"
+  [[ -z "$host_header" || "$host_header" =~ ^[A-Za-z0-9.-]+$ ]] || { warn "VMess Host 参数无效"; return 1; }
+  [[ -z "$fingerprint" || "$fingerprint" =~ ^[A-Za-z0-9._-]+$ ]] || { warn "VMess TLS 指纹参数无效"; return 1; }
+  if [[ "$transport_security" == 'tls' ]]; then
+    server_name="${server_name:-${host_header:-$address}}"
+    validate_hostname "$server_name" || { warn "VMess TLS SNI 无效"; return 1; }
+  fi
+
+  local normalized_network="$network"
+  [[ "$network" == "splithttp" ]] && normalized_network="xhttp"
+
+  jq -n -c --arg tag "$tag" --arg address "$address" --argjson port "$port" \
+    --arg id "$user_id" --arg security "$security" --arg network "$normalized_network" \
+    --arg transport_security "$transport_security" --arg server_name "$server_name" \
+    --arg path "$path_value" --arg host "$host_header" --arg fingerprint "$fingerprint" '
+      {
+        tag: $tag,
+        protocol: "vmess",
+        settings: {
+          vnext: [{address: $address, port: $port, users: [{id: $id, security: $security}]}]
+        },
+        streamSettings: (
+          {network: $network, security: $transport_security}
+          + (if $network == "tcp" then {tcpSettings: {header: {type: "none"}}}
+            elif $network == "ws" then {wsSettings: ({path: ("/" + $path)}
+              + (if $host == "" then {} else {headers: {Host: $host}} end))}
+            elif $network == "xhttp" then {xhttpSettings: ({path: ("/" + $path)}
+              + (if $host == "" then {} else {host: $host} end))}
+            else {} end)
+          + (if $transport_security == "tls" then
+              {tlsSettings: ({serverName: $server_name}
+                + (if $fingerprint == "" then {} else {fingerprint: $fingerprint} end))}
+            else {} end)
+        )
+      }
+    ' >"$candidate"
+}
+
+trojan_uri_to_json() {
+  local uri="$1"
+  local candidate="$2"
+  local tag="$3"
+  [[ "$uri" == trojan://* ]] || { warn "Trojan 链接必须以 trojan:// 开头"; return 1; }
+  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "Trojan 链接不能包含换行"; return 1; }
+
+  local remainder="${uri#trojan://}"
+  remainder="${remainder%%#*}"
+  local authority query=''
+  authority="${remainder%%\?*}"
+  [[ "$remainder" == *'?'* ]] && query="${remainder#*\?}"
+  [[ "$authority" == *@* && "${authority#*@}" != *@* ]] \
+    || { warn "Trojan 链接的密码或服务器格式无效"; return 1; }
+  local password host_port parsed_host parsed_port
+  password="$(url_decode "${authority%%@*}")" || { warn "Trojan 密码编码无效"; return 1; }
+  host_port="${authority#*@}"
+  parse_uri_host_port "$host_port" parsed_host parsed_port || { warn "Trojan 服务器地址或端口无效"; return 1; }
+  [[ -n "$password" && ${#password} -le 4096 ]] || { warn "Trojan 密码无效"; return 1; }
+
+  local pair raw_key raw_value key value
+  local -a pairs=()
+  local -A parameters=()
+  if [[ -n "$query" ]]; then
+    IFS='&' read -r -a pairs <<<"$query"
+    for pair in "${pairs[@]}"; do
+      [[ "$pair" == *=* ]] || { warn "Trojan 参数格式无效"; return 1; }
+      raw_key="${pair%%=*}"
+      raw_value="${pair#*=}"
+      key="$(url_decode "$raw_key")" || return 1
+      value="$(url_decode "$raw_value")" || return 1
+      key="${key,,}"
+      [[ -z "${parameters[$key]+present}" ]] || { warn "Trojan 参数重复：$key"; return 1; }
+      parameters[$key]="$value"
+    done
+  fi
+  local transport_security="${parameters[security]:-tls}"
+  local network="${parameters[type]:-tcp}"
+  local server_name="${parameters[sni]:-${parameters[peer]:-$parsed_host}}"
+  local fingerprint="${parameters[fp]:-chrome}"
+  [[ "${transport_security,,}" == 'tls' ]] || { warn "公网 Trojan 节点必须使用 TLS"; return 1; }
+  [[ "${network,,}" == 'tcp' ]] || { warn "当前 Trojan 导入仅支持 TCP 传输"; return 1; }
+  validate_hostname "$server_name" || { warn "Trojan TLS SNI 无效"; return 1; }
+  [[ "$fingerprint" =~ ^[A-Za-z0-9._-]+$ ]] || { warn "Trojan 指纹参数无效"; return 1; }
+
+  jq -n -c --arg tag "$tag" --arg address "$parsed_host" --argjson port "$parsed_port" \
+    --arg password "$password" --arg server_name "$server_name" --arg fingerprint "${fingerprint,,}" '
+      {
+        tag: $tag,
+        protocol: "trojan",
+        settings: {address: $address, port: $port, password: $password},
+        streamSettings: {
+          network: "tcp",
+          security: "tls",
+          tlsSettings: {serverName: $server_name, fingerprint: $fingerprint},
+          tcpSettings: {header: {type: "none"}}
+        }
+      }
+    ' >"$candidate"
+}
+
+shadowsocks_uri_to_json() {
+  local uri="$1"
+  local candidate="$2"
+  local tag="$3"
+  [[ "$uri" == ss://* ]] || { warn "Shadowsocks 链接必须以 ss:// 开头"; return 1; }
+  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "Shadowsocks 链接不能包含换行"; return 1; }
+
+  local remainder="${uri#ss://}"
+  remainder="${remainder%%#*}"
+  local without_query="${remainder%%\?*}"
+  if [[ "$remainder" == *'?'* ]]; then
+    local query="${remainder#*\?}"
+    [[ "$query" != plugin=* && "$query" != *'&plugin='* ]] \
+      || { warn "当前不支持带 SIP003 插件的 Shadowsocks 链接"; return 1; }
+  fi
+  without_query="${without_query%/}"
+
+  local userinfo host_port credentials method password parsed_host parsed_port
+  if [[ "$without_query" == *@* ]]; then
+    userinfo="${without_query%%@*}"
+    host_port="${without_query#*@}"
+    if [[ "$userinfo" == *:* ]]; then
+      credentials="$(url_decode "$userinfo")" || { warn "Shadowsocks 凭据编码无效"; return 1; }
+    else
+      credentials="$(base64_decode "$userinfo")" || { warn "Shadowsocks 凭据 Base64 编码无效"; return 1; }
+    fi
+  else
+    local decoded
+    decoded="$(base64_decode "$without_query")" || { warn "Shadowsocks 链接编码无效"; return 1; }
+    [[ "$decoded" == *@* ]] || { warn "Shadowsocks 链接缺少服务器"; return 1; }
+    credentials="${decoded%%@*}"
+    host_port="${decoded#*@}"
+  fi
+  [[ "$credentials" == *:* ]] || { warn "Shadowsocks 链接缺少加密方式或密码"; return 1; }
+  method="${credentials%%:*}"
+  password="${credentials#*:}"
+  parse_uri_host_port "$host_port" parsed_host parsed_port || { warn "Shadowsocks 服务器地址或端口无效"; return 1; }
+  method="${method,,}"
+  [[ "$method" =~ ^(2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305|aes-128-gcm|aes-256-gcm|chacha20-poly1305|chacha20-ietf-poly1305|xchacha20-poly1305|xchacha20-ietf-poly1305)$ ]] \
+    || { warn "Xray 不支持该 Shadowsocks 加密方式：$method"; return 1; }
+  [[ -n "$password" && ${#password} -le 4096 ]] || { warn "Shadowsocks 密码无效"; return 1; }
+
+  jq -n -c --arg tag "$tag" --arg address "$parsed_host" --argjson port "$parsed_port" \
+    --arg method "$method" --arg password "$password" '
+      {tag: $tag, protocol: "shadowsocks",
+       settings: {address: $address, port: $port, method: $method, password: $password}}
+    ' >"$candidate"
+}
+
+share_uri_to_json() {
+  case "$1" in
+    vless://*) vless_uri_to_json "$@" ;;
+    vmess://*) vmess_uri_to_json "$@" ;;
+    trojan://*) trojan_uri_to_json "$@" ;;
+    ss://*) shadowsocks_uri_to_json "$@" ;;
+    socks://*|socks5://*) socks_uri_to_json "$@" ;;
+    http://*|https://*) http_uri_to_json "$@" ;;
+    *) warn "支持 vless://、vmess://、trojan://、ss://、socks5:// 和 http:// 分享链接"; return 1 ;;
+  esac
+}
+
+install_proxy_candidate() {
+  local candidate="$1"
+  local tag="$2"
+  local target="${PROXY_DIR}/${tag}.json"
+  [[ ! -e "$target" ]] \
+    || { warn "代理 '${tag}' 已存在；请先删除或换一个名称"; return 1; }
+  chmod 0600 "$candidate"
+  mv "$candidate" "$target"
+  if ! apply_manager_change; then
+    rm -f -- "$target"
+    return 1
+  fi
+  info "已添加第三方代理：$tag"
+}
+
+import_proxy_uri() {
+  local uri default_name name tag candidate
+  read -r -p '请粘贴分享链接（vless/vmess/trojan/ss/socks5/http，0 返回）：' uri || return 1
+  [[ "$uri" != '0' ]] || return 0
+  default_name="$(proxy_uri_default_name "$uri")"
+  prompt_value_or_return name '代理名称' "$default_name" || return 0
+  tag="$(normalize_proxy_tag "$name")" || return 1
+  make_work_dir
+  candidate="${WORK_DIR}/${tag}.json"
+  share_uri_to_json "$uri" "$candidate" "$tag" || return 1
+  install_proxy_candidate "$candidate" "$tag"
+}
+
+add_guided_proxy() {
+  local protocol="$1"
+  local name tag address port user password candidate
+  prompt_value_or_return name '代理名称' "$protocol" || return 0
+  tag="$(normalize_proxy_tag "$name")" || return 1
+  read -r -p '服务器地址（0 返回）：' address || return 1
+  [[ "$address" != '0' ]] || return 0
+  read -r -p '服务器端口（0 返回）：' port || return 1
+  [[ "$port" != '0' ]] || return 0
+  validate_server_address "$address" || { warn "代理服务器地址无效"; return 1; }
+  validate_port "$port" || { warn "代理服务器端口无效"; return 1; }
+  port="$((10#$port))"
+  read -r -p '用户名（留空表示无认证，0 返回）：' user || return 1
+  [[ "$user" != '0' ]] || return 0
+  password=''
+  if [[ -n "$user" ]]; then
+    read -r -s -p '密码：' password
+    printf '\n'
+  fi
+  make_work_dir
+  candidate="${WORK_DIR}/${tag}.json"
+  jq -n -c --arg tag "$tag" --arg protocol "$protocol" --arg address "$address" \
+    --argjson port "$port" --arg user "$user" --arg pass "$password" '
+      {
+        tag: $tag,
+        protocol: $protocol,
+        settings: {
+          servers: [
+            ({address: $address, port: $port}
+              + if $user == "" then {} else {users: [{user: $user, pass: $pass}]} end)
+          ]
+        }
+      }
+    ' >"$candidate"
+  install_proxy_candidate "$candidate" "$tag"
+}
+
+delete_proxy_outbound() {
+  local tag target backup routes_backup
+  select_proxy_tag tag || return 0
+  target="${PROXY_DIR}/${tag}.json"
+  [[ -f "$target" ]] || { warn "找不到代理：$tag"; return 1; }
+  prompt_yes_no PROXY_DELETE_CONFIRM "删除 ${tag} 及其分流规则？" off
+  [[ "$PROXY_DELETE_CONFIRM" == "on" ]] || { info "已取消"; return 0; }
+  install -d -m 0700 "${BACKUP_DIR}/deleted-proxies"
+  backup="${BACKUP_DIR}/deleted-proxies/${tag}-$(date -u +%Y%m%dT%H%M%SZ).json"
+  make_work_dir
+  routes_backup="${WORK_DIR}/routes.conf.backup"
+  cp -a "$ROUTES_FILE" "$routes_backup"
+  mv "$target" "$backup"
+  remove_route_record "$tag"
+  if ! apply_manager_change; then
+    mv "$backup" "$target"
+    cp -a "$routes_backup" "$ROUTES_FILE"
+    return 1
+  fi
+  info "代理已删除；可恢复备份：$backup"
+}
+
+# ==============================================================================
+# 10. Configuration & Service Generator
+# ==============================================================================
 write_config() {
   local output="$1"
   local warp_outbound='' imported_outbounds='' managed_rules=''
@@ -1145,6 +2008,51 @@ write_config() {
   fi
   imported_outbounds="$(json_imported_outbounds)"
   managed_rules="$(json_managed_route_rules)"
+
+  local inbound_clients inbound_stream_settings
+  if [[ "$NETWORK" == "xhttp" ]]; then
+    inbound_clients='[{"id": "'"${SAVED_UUID}"'"}]'
+    inbound_stream_settings='{
+        "network": "xhttp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "'"${SNI}"':443",
+          "xver": 0,
+          "serverNames": ["'"${SNI}"'"],
+          "privateKey": "'"${SAVED_REALITY_PRIVATE_KEY}"'",
+          "shortIds": ["'"${SAVED_SHORT_ID}"'"]
+        },
+        "xhttpSettings": {
+          "path": "'"${XHTTP_PATH}"'",
+          "mode": "'"${XHTTP_MODE}"'"
+        }
+      }'
+  else
+    inbound_clients='[{"id": "'"${SAVED_UUID}"'", "flow": "xtls-rprx-vision"}]'
+    inbound_stream_settings='{
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "'"${SNI}"':443",
+          "xver": 0,
+          "serverNames": ["'"${SNI}"'"],
+          "privateKey": "'"${SAVED_REALITY_PRIVATE_KEY}"'",
+          "shortIds": ["'"${SAVED_SHORT_ID}"'"],
+          "limitFallbackUpload": {
+            "afterBytes": 10485760,
+            "bytesPerSec": 1048576,
+            "burstBytesPerSec": 5242880
+          },
+          "limitFallbackDownload": {
+            "afterBytes": 10485760,
+            "bytesPerSec": 1048576,
+            "burstBytesPerSec": 5242880
+          }
+        }
+      }'
+  fi
 
   cat >"$output" <<EOF
 {
@@ -1158,36 +2066,10 @@ write_config() {
       "port": ${PORT},
       "protocol": "vless",
       "settings": {
-        "clients": [
-          {
-            "id": "${SAVED_UUID}",
-            "flow": "xtls-rprx-vision"
-          }
-        ],
+        "clients": ${inbound_clients},
         "decryption": "none"
       },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "reality",
-        "realitySettings": {
-          "show": false,
-          "dest": "${SNI}:443",
-          "xver": 0,
-          "serverNames": ["${SNI}"],
-          "privateKey": "${SAVED_REALITY_PRIVATE_KEY}",
-          "shortIds": ["${SAVED_SHORT_ID}"],
-          "limitFallbackUpload": {
-            "afterBytes": 10485760,
-            "bytesPerSec": 1048576,
-            "burstBytesPerSec": 5242880
-          },
-          "limitFallbackDownload": {
-            "afterBytes": 10485760,
-            "bytesPerSec": 1048576,
-            "burstBytesPerSec": 5242880
-          }
-        }
-      },
+      "streamSettings": ${inbound_stream_settings},
       "sniffing": {
         "enabled": true,
         "destOverride": ["http", "tls", "quic"],
@@ -1201,6 +2083,20 @@ write_config() {
       "protocol": "freedom",
       "settings": {
         "targetStrategy": "$(direct_strategy)"
+      }
+    },
+    {
+      "tag": "direct-v4",
+      "protocol": "freedom",
+      "settings": {
+        "targetStrategy": "UseIPv4"
+      }
+    },
+    {
+      "tag": "direct-v6",
+      "protocol": "freedom",
+      "settings": {
+        "targetStrategy": "UseIPv6"
       }
     }${warp_outbound}${imported_outbounds},
     {
@@ -1316,6 +2212,13 @@ install_release_files() {
   atomic_install 0644 "${XRAY_RELEASE_DIR}/geosite.dat" "${ASSET_DIR}/geosite.dat" || return 1
 }
 
+install_geodata_files() {
+  local source_dir="$1"
+  install -d -m 0755 "$ASSET_DIR" || return 1
+  atomic_install 0644 "${source_dir}/geoip.dat" "${ASSET_DIR}/geoip.dat" || return 1
+  atomic_install 0644 "${source_dir}/geosite.dat" "${ASSET_DIR}/geosite.dat" || return 1
+}
+
 commit_full_installation() {
   local candidate_config="$1"
   local candidate_service="$2"
@@ -1348,6 +2251,9 @@ start_service_or_rollback() {
   fi
 }
 
+# ==============================================================================
+# 11. Firewall Handlers
+# ==============================================================================
 firewall_ufw() {
   command -v ufw >/dev/null 2>&1 || return 1
   ufw allow "${PORT}/tcp" comment 'xray-node' >/dev/null 2>&1 \
@@ -1421,15 +2327,37 @@ url_host() {
   fi
 }
 
+url_encode() {
+  local string="$1"
+  local length="${#string}"
+  local index char
+  for (( index = 0; index < length; index++ )); do
+    char="${string:index:1}"
+    case "$char" in
+      [a-zA-Z0-9.~_-]) printf '%s' "$char" ;;
+      *) printf '%%%02X' "'$char" ;;
+    esac
+  done
+}
+
 client_uri() {
   [[ -f "$STATE_FILE" ]] || die "node state was not found; run install first"
   load_state
   [[ -n "$SAVED_SERVER_ADDRESS" && -n "$SAVED_PORT" && -n "$SAVED_UUID" \
     && -n "$SAVED_SNI" && -n "$SAVED_REALITY_PUBLIC_KEY" && -n "$SAVED_SHORT_ID" ]] \
     || die "node state is incomplete"
-  printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#xray-reality\n' \
-    "$SAVED_UUID" "$(url_host "$SAVED_SERVER_ADDRESS")" "$SAVED_PORT" "$SAVED_SNI" \
-    "$SAVED_REALITY_PUBLIC_KEY" "$SAVED_SHORT_ID"
+
+  if [[ "${SAVED_NETWORK:-tcp}" == "xhttp" ]]; then
+    local enc_path
+    enc_path="$(url_encode "${SAVED_XHTTP_PATH:-/xhttp}")"
+    printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&path=%s&mode=%s#xray-xhttp\n' \
+      "$SAVED_UUID" "$(url_host "$SAVED_SERVER_ADDRESS")" "$SAVED_PORT" "$SAVED_SNI" \
+      "$SAVED_REALITY_PUBLIC_KEY" "$SAVED_SHORT_ID" "$enc_path" "${SAVED_XHTTP_MODE:-auto}"
+  else
+    printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#xray-reality\n' \
+      "$SAVED_UUID" "$(url_host "$SAVED_SERVER_ADDRESS")" "$SAVED_PORT" "$SAVED_SNI" \
+      "$SAVED_REALITY_PUBLIC_KEY" "$SAVED_SHORT_ID"
+  fi
 }
 
 check_reality_target() {
@@ -1495,6 +2423,9 @@ pause_menu() {
   read -r -p '按 Enter 返回菜单...' _
 }
 
+# ==============================================================================
+# 12. Interactive Sub-Managers & Views
+# ==============================================================================
 list_proxy_outbounds() {
   printf '%-5s %-28s %-14s %s\n' '编号' 'TAG' '协议' '服务器'
   [[ -d "$PROXY_DIR" ]] || { printf '%s\n' '(暂无第三方代理)'; return 0; }
@@ -1507,7 +2438,7 @@ list_proxy_outbounds() {
     ((index += 1))
     tag="$(basename "$proxy_file" .json)"
     protocol="$(jq -r '.protocol // "?"' "$proxy_file")"
-    server="$(jq -r '.settings.address // .settings.vnext[0].address // .settings.peers[0].endpoint // "-"' "$proxy_file")"
+    server="$(jq -r '.settings.address // .settings.servers[0].address // .settings.vnext[0].address // .settings.peers[0].endpoint // "-"' "$proxy_file")"
     printf '%-5s %-28s %-14s %s\n' "${index})" "$tag" "$protocol" "$server"
   done
   (( index > 0 )) || printf '%s\n' '(暂无第三方代理)'
@@ -1515,7 +2446,11 @@ list_proxy_outbounds() {
 
 list_available_outbounds() {
   local index=1
-  printf '  %-5s %-28s %s\n' "${index})" direct '直连（默认出口）'
+  printf '  %-5s %-28s %s\n' "${index})" direct '直连（默认出口策略）'
+  ((index += 1))
+  printf '  %-5s %-28s %s\n' "${index})" direct-v4 '直连 IPv4 出口 (UseIPv4)'
+  ((index += 1))
+  printf '  %-5s %-28s %s\n' "${index})" direct-v6 '直连 IPv6 出口 (UseIPv6)'
   ((index += 1))
   printf '  %-5s %-28s %s\n' "${index})" block '阻止匹配流量'
   ((index += 1))
@@ -1540,7 +2475,7 @@ list_available_outbounds() {
 
 select_outbound_tag() {
   local variable_name="$1"
-  local -a tags=(direct block warp)
+  local -a tags=(direct direct-v4 direct-v6 block warp)
   local proxy_file candidate_tag choice
   local files=()
   shopt -s nullglob
@@ -1610,6 +2545,7 @@ list_route_records() {
     return 0
   fi
   local outbound_tag matchers state token index=0 matcher_index
+  local -a tokens=()
   while IFS='|' read -r outbound_tag matchers; do
     [[ -n "$outbound_tag" && -n "$matchers" ]] || continue
     ((index += 1))
@@ -1909,7 +2845,7 @@ run_routing_manager() {
   2) 添加规则
   3) 编辑规则
   4) 删除规则
-  5) 查看可用出口
+  5) 查看可用出口 (Direct V4/V6/WARP/代理)
   0) 返回主菜单
 EOF
     local choice
@@ -1926,19 +2862,15 @@ EOF
   done
 }
 
-normalize_proxy_tag() {
-  local name="${1,,}"
-  name="$(sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-+/-/g' <<<"$name")"
-  [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] \
-    || { warn "代理名称转换后须为 1-32 位小写字母、数字或连字符"; return 1; }
-  printf 'proxy-%s\n' "$name"
-}
-
 reload_manager_settings() {
   PORT=''
   SNI=''
   SERVER_ADDRESS=''
   IP_PREFERENCE=''
+  DIRECT_STRATEGY=''
+  NETWORK=''
+  XHTTP_PATH=''
+  XHTTP_MODE=''
   WARP_ENABLED=''
   WARP_GEOSITES=''
   FIREWALL_MODE=''
@@ -1957,22 +2889,29 @@ apply_edited_setting() {
 run_settings_manager() {
   prepare_manager_context
   while true; do
-    printf '\n节点设置\n'
+    printf '\n节点与传输设置\n'
     printf '  入站端口：%s/tcp\n' "$PORT"
     printf '  REALITY SNI：%s\n' "$SNI"
+    printf '  传输协议：%s\n' "$NETWORK"
+    if [[ "$NETWORK" == "xhttp" ]]; then
+      printf '  XHTTP 路径：%s (模式: %s)\n' "$XHTTP_PATH" "$XHTTP_MODE"
+    fi
     printf '  客户端地址：%s\n' "${SERVER_ADDRESS:-自动检测}"
-    printf '  IP 优先级：IPv%s\n' "$IP_PREFERENCE"
+    printf '  Direct 出口策略：%s\n' "$(direct_strategy)"
+    printf '  全局 IP 优先级：IPv%s\n' "$IP_PREFERENCE"
     printf '  防火墙：%s\n' "$FIREWALL_MODE"
     printf '  WARP：%s\n' "$WARP_ENABLED"
     cat <<'EOF'
 
   1) 修改入站端口
   2) 修改 REALITY SNI
-  3) 修改客户端公网地址
-  4) 修改 IP 优先级
-  5) 修改防火墙模式
-  6) 管理 WARP
-  7) 重新生成 UUID 和 REALITY 密钥
+  3) 修改传输协议 (TCP / XHTTP)
+  4) 修改客户端公网地址
+  5) 修改 Direct 直连出口策略 (IPv4 / IPv6 优先/仅限)
+  6) 修改全局 IP 优先级 (IPv4 / IPv6)
+  7) 修改防火墙模式
+  8) 管理 WARP 出口
+  9) 重新生成 UUID 和 REALITY 密钥
   0) 返回主菜单
 EOF
     local choice value previous
@@ -2003,6 +2942,16 @@ EOF
         pause_menu
         ;;
       3)
+        previous="$NETWORK"
+        select_transport_network value "$NETWORK" || continue
+        NETWORK="$value"
+        if [[ "$NETWORK" == "xhttp" ]]; then
+          prompt_value_or_return XHTTP_PATH 'XHTTP 路径' "$XHTTP_PATH" || { NETWORK="$previous"; continue; }
+        fi
+        apply_edited_setting || NETWORK="$previous"
+        pause_menu
+        ;;
+      4)
         previous="$SERVER_ADDRESS"
         prompt_value_or_return value '客户端链接使用的公网 IP/域名' "$SERVER_ADDRESS" || continue
         validate_server_address "$value" || { warn "公网 IP/域名无效"; pause_menu; continue; }
@@ -2010,14 +2959,21 @@ EOF
         apply_edited_setting || SERVER_ADDRESS="$previous"
         pause_menu
         ;;
-      4)
+      5)
+        previous="$DIRECT_STRATEGY"
+        select_direct_strategy value "${DIRECT_STRATEGY:-$(direct_strategy)}" || continue
+        DIRECT_STRATEGY="$value"
+        apply_edited_setting || DIRECT_STRATEGY="$previous"
+        pause_menu
+        ;;
+      6)
         previous="$IP_PREFERENCE"
         select_ip_preference value "$IP_PREFERENCE" || continue
         IP_PREFERENCE="$value"
         apply_edited_setting || IP_PREFERENCE="$previous"
         pause_menu
         ;;
-      5)
+      7)
         previous="$FIREWALL_MODE"
         select_firewall_mode value "$FIREWALL_MODE" || continue
         FIREWALL_MODE="$value"
@@ -2030,11 +2986,11 @@ EOF
         fi
         pause_menu
         ;;
-      6)
+      8)
         run_warp_manager prepared
         reload_manager_settings
         ;;
-      7)
+      9)
         warn "重新生成后，所有旧客户端链接都会失效"
         prompt_yes_no IDENTITY_CONFIRM '确认重新生成节点身份？' off
         [[ "$IDENTITY_CONFIRM" == 'on' ]] || { info "已取消"; continue; }
@@ -2055,498 +3011,6 @@ EOF
   done
 }
 
-install_proxy_candidate() {
-  local candidate="$1"
-  local tag="$2"
-  local target="${PROXY_DIR}/${tag}.json"
-  [[ ! -e "$target" ]] \
-    || { warn "代理 '${tag}' 已存在；请先删除或换一个名称"; return 1; }
-  chmod 0600 "$candidate"
-  mv "$candidate" "$target"
-  if ! apply_manager_change; then
-    rm -f -- "$target"
-    return 1
-  fi
-  info "已添加第三方代理：$tag"
-}
-
-url_decode() {
-  local encoded="$1"
-  local decoded='' character hex byte index
-  for ((index = 0; index < ${#encoded}; index++)); do
-    character="${encoded:index:1}"
-    if [[ "$character" == '%' ]]; then
-      (( index + 2 < ${#encoded} )) || return 1
-      hex="${encoded:index+1:2}"
-      [[ "$hex" =~ ^[0-9A-Fa-f]{2}$ && "$hex" != '00' ]] || return 1
-      printf -v byte '%b' "\\x${hex}"
-      decoded+="$byte"
-      ((index += 2))
-    else
-      decoded+="$character"
-    fi
-  done
-  [[ "$decoded" != *$'\r'* && "$decoded" != *$'\n'* ]] || return 1
-  printf '%s\n' "$decoded"
-}
-
-base64_decode() {
-  local encoded="$1"
-  [[ -n "$encoded" && "$encoded" != *$'\r'* && "$encoded" != *$'\n'* ]] || return 1
-  [[ "$encoded" =~ ^[A-Za-z0-9+/_-]*={0,2}$ ]] || return 1
-
-  local normalized="${encoded//-/+}"
-  normalized="${normalized//_/\/}"
-  normalized="${normalized%%=*}"
-  case $((${#normalized} % 4)) in
-    0) ;;
-    2) normalized+='==' ;;
-    3) normalized+='=' ;;
-    *) return 1 ;;
-  esac
-  printf '%s' "$normalized" | openssl base64 -d -A 2>/dev/null
-}
-
-share_uri_fragment_name() {
-  local uri="$1"
-  local fallback="$2"
-  local fragment="$fallback"
-  if [[ "$uri" == *'#'* && -n "${uri#*#}" ]]; then
-    fragment="$(url_decode "${uri#*#}")" || fragment="$fallback"
-  fi
-  if ! normalize_proxy_tag "$fragment" >/dev/null 2>&1; then
-    fragment="$fallback"
-  fi
-  printf '%s\n' "$fragment"
-}
-
-vless_uri_default_name() {
-  share_uri_fragment_name "$1" vless
-}
-
-vmess_uri_default_name() {
-  local uri="$1"
-  local encoded decoded name='vmess'
-  encoded="${uri#vmess://}"
-  encoded="${encoded%%#*}"
-  if decoded="$(base64_decode "$encoded")"; then
-    name="$(jq -r 'if type == "object" then (.ps // "vmess") else "vmess" end' <<<"$decoded" 2>/dev/null || printf vmess)"
-  fi
-  if ! normalize_proxy_tag "$name" >/dev/null 2>&1; then
-    name='vmess'
-  fi
-  printf '%s\n' "$name"
-}
-
-proxy_uri_default_name() {
-  case "$1" in
-    vless://*) vless_uri_default_name "$1" ;;
-    vmess://*) vmess_uri_default_name "$1" ;;
-    trojan://*) share_uri_fragment_name "$1" trojan ;;
-    ss://*) share_uri_fragment_name "$1" shadowsocks ;;
-    *) printf 'proxy\n' ;;
-  esac
-}
-
-parse_uri_host_port() {
-  local authority_value="${1%/}"
-  local host_variable="$2"
-  local port_variable="$3"
-  local result_host result_port result_suffix
-  if [[ "$authority_value" == \[* ]]; then
-    [[ "$authority_value" == *']:'* ]] || return 1
-    result_host="${authority_value#\[}"
-    result_host="${result_host%%\]*}"
-    result_suffix="${authority_value#*\]}"
-    result_port="${result_suffix#:}"
-  else
-    [[ "$authority_value" == *:* ]] || return 1
-    result_host="${authority_value%:*}"
-    result_port="${authority_value##*:}"
-    [[ "$result_host" != *:* ]] || return 1
-  fi
-  validate_server_address "$result_host" || return 1
-  validate_port "$result_port" || return 1
-  printf -v "$host_variable" '%s' "$result_host"
-  printf -v "$port_variable" '%s' "$((10#$result_port))"
-}
-
-vless_uri_to_json() {
-  local uri="$1"
-  local candidate="$2"
-  local tag="$3"
-  [[ "$uri" == vless://* ]] || { warn "仅支持 vless:// 分享链接"; return 1; }
-  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] \
-    || { warn "VLESS 链接不能包含换行"; return 1; }
-
-  local remainder="${uri#vless://}"
-  remainder="${remainder%%#*}"
-  [[ "$remainder" == *'?'* ]] || { warn "VLESS 链接缺少参数"; return 1; }
-  local authority="${remainder%%\?*}"
-  local query="${remainder#*\?}"
-  authority="${authority%/}"
-  [[ "$authority" == *@* && "${authority#*@}" != *@* ]] \
-    || { warn "VLESS 链接的用户或服务器格式无效"; return 1; }
-
-  local user_raw="${authority%%@*}"
-  local host_port="${authority#*@}"
-  local user_id host port suffix
-  user_id="$(url_decode "$user_raw")" || { warn "VLESS 用户 ID 编码无效"; return 1; }
-  if [[ "$host_port" == \[* ]]; then
-    [[ "$host_port" == *']:'* ]] || { warn "IPv6 服务器必须使用 [地址]:端口"; return 1; }
-    host="${host_port#\[}"
-    host="${host%%\]*}"
-    suffix="${host_port#*\]}"
-    port="${suffix#:}"
-  else
-    [[ "$host_port" == *:* ]] || { warn "VLESS 链接缺少服务器端口"; return 1; }
-    host="${host_port%:*}"
-    port="${host_port##*:}"
-    [[ "$host" != *:* ]] || { warn "IPv6 服务器地址必须放在方括号中"; return 1; }
-  fi
-
-  [[ "$user_id" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] \
-    || { warn "VLESS 用户 ID 必须是 UUID"; return 1; }
-  validate_server_address "$host" || { warn "VLESS 服务器地址无效"; return 1; }
-  validate_port "$port" || { warn "VLESS 服务器端口无效"; return 1; }
-  port="$((10#$port))"
-
-  local pair raw_key raw_value key value
-  local -a pairs=()
-  local -A parameters=()
-  IFS='&' read -r -a pairs <<<"$query"
-  for pair in "${pairs[@]}"; do
-    [[ "$pair" == *=* ]] || { warn "VLESS 参数格式无效"; return 1; }
-    raw_key="${pair%%=*}"
-    raw_value="${pair#*=}"
-    key="$(url_decode "$raw_key")" || { warn "VLESS 参数名称编码无效"; return 1; }
-    value="$(url_decode "$raw_value")" || { warn "VLESS 参数值编码无效"; return 1; }
-    key="${key,,}"
-    [[ -z "${parameters[$key]+present}" ]] \
-      || { warn "VLESS 参数重复：$key"; return 1; }
-    parameters[$key]="$value"
-  done
-
-  local encryption="${parameters[encryption]:-none}"
-  local flow="${parameters[flow]:-}"
-  local security="${parameters[security]:-none}"
-  local network="${parameters[type]:-tcp}"
-  local header_type="${parameters[headertype]:-none}"
-  local server_name="${parameters[sni]:-}"
-  local fingerprint="${parameters[fp]:-chrome}"
-  local public_key="${parameters[pbk]:-}"
-  local short_id="${parameters[sid]:-}"
-  local spider_x="${parameters[spx]:-/}"
-  local spider_path
-
-  [[ "${encryption,,}" == 'none' ]] || { warn "仅支持 encryption=none 的 VLESS 节点"; return 1; }
-  [[ -z "$flow" || "$flow" == 'xtls-rprx-vision' ]] \
-    || { warn "不支持的 VLESS flow：$flow"; return 1; }
-  [[ "${security,,}" == 'reality' ]] || { warn "仅支持 security=reality 的 VLESS 链接"; return 1; }
-  [[ "${network,,}" == 'tcp' && "${header_type,,}" == 'none' ]] \
-    || { warn "当前仅支持 type=tcp、headerType=none 的 VLESS REALITY 节点"; return 1; }
-  validate_hostname "$server_name" || { warn "VLESS REALITY SNI 无效"; return 1; }
-  [[ "$fingerprint" =~ ^[A-Za-z0-9._-]+$ ]] || { warn "VLESS 指纹参数无效"; return 1; }
-  [[ "$public_key" =~ ^[A-Za-z0-9_-]{43}$ ]] || { warn "VLESS REALITY 公钥无效"; return 1; }
-  [[ "$short_id" =~ ^([0-9A-Fa-f]{2}){0,8}$ ]] || { warn "VLESS REALITY short ID 无效"; return 1; }
-  [[ "$spider_x" == /* && ${#spider_x} -le 2048 ]] || { warn "VLESS REALITY spiderX 无效"; return 1; }
-  spider_path="${spider_x#/}"
-
-  jq -n -c --arg tag "$tag" --arg address "$host" --argjson port "$port" \
-    --arg id "$user_id" --arg flow "$flow" --arg server_name "$server_name" \
-    --arg fingerprint "${fingerprint,,}" --arg public_key "$public_key" \
-    --arg short_id "${short_id,,}" --arg spider_path "$spider_path" '
-      {
-        tag: $tag,
-        protocol: "vless",
-        settings: {
-          vnext: [{
-            address: $address,
-            port: $port,
-            users: [({id: $id, encryption: "none"}
-              + if $flow == "" then {} else {flow: $flow} end)]
-          }]
-        },
-        streamSettings: {
-          network: "tcp",
-          security: "reality",
-          realitySettings: {
-            fingerprint: $fingerprint,
-            serverName: $server_name,
-            publicKey: $public_key,
-            shortId: $short_id,
-            spiderX: ("/" + $spider_path)
-          },
-          tcpSettings: {header: {type: "none"}}
-        }
-      }
-    ' >"$candidate"
-}
-
-vmess_uri_to_json() {
-  local uri="$1"
-  local candidate="$2"
-  local tag="$3"
-  [[ "$uri" == vmess://* ]] || { warn "VMess 链接必须以 vmess:// 开头"; return 1; }
-  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "VMess 链接不能包含换行"; return 1; }
-
-  local encoded="${uri#vmess://}"
-  encoded="${encoded%%#*}"
-  local decoded
-  decoded="$(base64_decode "$encoded")" || { warn "VMess 链接的 Base64 编码无效"; return 1; }
-  jq -e 'type == "object"' <<<"$decoded" >/dev/null 2>&1 \
-    || { warn "VMess 链接内容不是有效 JSON"; return 1; }
-
-  local version address port user_id alter_id security network transport_security server_name path_value host_header header_type fingerprint
-  version="$(jq -r '.v // "2" | tostring' <<<"$decoded")"
-  address="$(jq -r '.add // empty | tostring' <<<"$decoded")"
-  port="$(jq -r '.port // empty | tostring' <<<"$decoded")"
-  user_id="$(jq -r '.id // empty | tostring' <<<"$decoded")"
-  alter_id="$(jq -r '.aid // "0" | tostring' <<<"$decoded")"
-  security="$(jq -r '.scy // "auto" | tostring | ascii_downcase' <<<"$decoded")"
-  network="$(jq -r '.net // "tcp" | tostring | ascii_downcase' <<<"$decoded")"
-  transport_security="$(jq -r '.tls // "none" | tostring | ascii_downcase' <<<"$decoded")"
-  server_name="$(jq -r '.sni // empty | tostring' <<<"$decoded")"
-  path_value="$(jq -r '.path // "/" | tostring' <<<"$decoded")"
-  host_header="$(jq -r '.host // empty | tostring' <<<"$decoded")"
-  header_type="$(jq -r '.type // "none" | tostring | ascii_downcase' <<<"$decoded")"
-  fingerprint="$(jq -r '.fp // empty | tostring | ascii_downcase' <<<"$decoded")"
-
-  [[ "$version" == '2' ]] || { warn "仅支持 VMess 分享链接版本 2"; return 1; }
-  validate_server_address "$address" || { warn "VMess 服务器地址无效"; return 1; }
-  validate_port "$port" || { warn "VMess 服务器端口无效"; return 1; }
-  port="$((10#$port))"
-  [[ "$user_id" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] \
-    || { warn "VMess 用户 ID 必须是 UUID"; return 1; }
-  [[ "$alter_id" == '0' ]] \
-    || { warn "当前 Xray 仅支持 alterId=0 的 VMess 节点"; return 1; }
-  [[ "$security" =~ ^(auto|aes-128-gcm|chacha20-poly1305)$ ]] \
-    || { warn "不支持的 VMess 加密方式：$security"; return 1; }
-  [[ "$network" == 'tcp' || "$network" == 'ws' ]] \
-    || { warn "当前 VMess 导入仅支持 TCP 或 WebSocket 传输"; return 1; }
-  [[ -z "$header_type" || "$header_type" == 'none' ]] \
-    || { warn "当前 VMess 导入不支持 HTTP 伪装头"; return 1; }
-  [[ "$transport_security" == 'none' || "$transport_security" == 'tls' ]] \
-    || { warn "当前 VMess 导入仅支持无传输安全或 TLS"; return 1; }
-  [[ "$path_value" == /* && ${#path_value} -le 2048 ]] || { warn "VMess WebSocket 路径无效"; return 1; }
-  path_value="${path_value#/}"
-  [[ -z "$host_header" || "$host_header" =~ ^[A-Za-z0-9.-]+$ ]] || { warn "VMess Host 参数无效"; return 1; }
-  [[ -z "$fingerprint" || "$fingerprint" =~ ^[A-Za-z0-9._-]+$ ]] || { warn "VMess TLS 指纹参数无效"; return 1; }
-  if [[ "$transport_security" == 'tls' ]]; then
-    server_name="${server_name:-${host_header:-$address}}"
-    validate_hostname "$server_name" || { warn "VMess TLS SNI 无效"; return 1; }
-  fi
-
-  jq -n -c --arg tag "$tag" --arg address "$address" --argjson port "$port" \
-    --arg id "$user_id" --arg security "$security" --arg network "$network" \
-    --arg transport_security "$transport_security" --arg server_name "$server_name" \
-    --arg path "$path_value" --arg host "$host_header" --arg fingerprint "$fingerprint" '
-      {
-        tag: $tag,
-        protocol: "vmess",
-        settings: {
-          vnext: [{address: $address, port: $port, users: [{id: $id, security: $security}]}]
-        },
-        streamSettings: ({network: $network, security: $transport_security}
-          + if $network == "tcp" then {tcpSettings: {header: {type: "none"}}}
-            else {wsSettings: ({path: ("/" + $path)}
-              + if $host == "" then {} else {headers: {Host: $host}} end)} end
-          + if $transport_security == "tls" then
-              {tlsSettings: ({serverName: $server_name}
-                + if $fingerprint == "" then {} else {fingerprint: $fingerprint} end)}
-            else {} end)
-      }
-    ' >"$candidate"
-}
-
-trojan_uri_to_json() {
-  local uri="$1"
-  local candidate="$2"
-  local tag="$3"
-  [[ "$uri" == trojan://* ]] || { warn "Trojan 链接必须以 trojan:// 开头"; return 1; }
-  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "Trojan 链接不能包含换行"; return 1; }
-
-  local remainder="${uri#trojan://}"
-  remainder="${remainder%%#*}"
-  local authority query=''
-  authority="${remainder%%\?*}"
-  [[ "$remainder" == *'?'* ]] && query="${remainder#*\?}"
-  [[ "$authority" == *@* && "${authority#*@}" != *@* ]] \
-    || { warn "Trojan 链接的密码或服务器格式无效"; return 1; }
-  local password host_port parsed_host parsed_port
-  password="$(url_decode "${authority%%@*}")" || { warn "Trojan 密码编码无效"; return 1; }
-  host_port="${authority#*@}"
-  parse_uri_host_port "$host_port" parsed_host parsed_port || { warn "Trojan 服务器地址或端口无效"; return 1; }
-  [[ -n "$password" && ${#password} -le 4096 ]] || { warn "Trojan 密码无效"; return 1; }
-
-  local pair raw_key raw_value key value
-  local -a pairs=()
-  local -A parameters=()
-  if [[ -n "$query" ]]; then
-    IFS='&' read -r -a pairs <<<"$query"
-    for pair in "${pairs[@]}"; do
-      [[ "$pair" == *=* ]] || { warn "Trojan 参数格式无效"; return 1; }
-      raw_key="${pair%%=*}"
-      raw_value="${pair#*=}"
-      key="$(url_decode "$raw_key")" || return 1
-      value="$(url_decode "$raw_value")" || return 1
-      key="${key,,}"
-      [[ -z "${parameters[$key]+present}" ]] || { warn "Trojan 参数重复：$key"; return 1; }
-      parameters[$key]="$value"
-    done
-  fi
-  local transport_security="${parameters[security]:-tls}"
-  local network="${parameters[type]:-tcp}"
-  local server_name="${parameters[sni]:-${parameters[peer]:-$parsed_host}}"
-  local fingerprint="${parameters[fp]:-chrome}"
-  [[ "${transport_security,,}" == 'tls' ]] || { warn "公网 Trojan 节点必须使用 TLS"; return 1; }
-  [[ "${network,,}" == 'tcp' ]] || { warn "当前 Trojan 导入仅支持 TCP 传输"; return 1; }
-  validate_hostname "$server_name" || { warn "Trojan TLS SNI 无效"; return 1; }
-  [[ "$fingerprint" =~ ^[A-Za-z0-9._-]+$ ]] || { warn "Trojan 指纹参数无效"; return 1; }
-
-  jq -n -c --arg tag "$tag" --arg address "$parsed_host" --argjson port "$parsed_port" \
-    --arg password "$password" --arg server_name "$server_name" --arg fingerprint "${fingerprint,,}" '
-      {
-        tag: $tag,
-        protocol: "trojan",
-        settings: {address: $address, port: $port, password: $password},
-        streamSettings: {
-          network: "tcp",
-          security: "tls",
-          tlsSettings: {serverName: $server_name, fingerprint: $fingerprint},
-          tcpSettings: {header: {type: "none"}}
-        }
-      }
-    ' >"$candidate"
-}
-
-shadowsocks_uri_to_json() {
-  local uri="$1"
-  local candidate="$2"
-  local tag="$3"
-  [[ "$uri" == ss://* ]] || { warn "Shadowsocks 链接必须以 ss:// 开头"; return 1; }
-  [[ "$uri" != *$'\r'* && "$uri" != *$'\n'* ]] || { warn "Shadowsocks 链接不能包含换行"; return 1; }
-
-  local remainder="${uri#ss://}"
-  remainder="${remainder%%#*}"
-  local without_query="${remainder%%\?*}"
-  if [[ "$remainder" == *'?'* ]]; then
-    local query="${remainder#*\?}"
-    [[ "$query" != plugin=* && "$query" != *'&plugin='* ]] \
-      || { warn "当前不支持带 SIP003 插件的 Shadowsocks 链接"; return 1; }
-  fi
-  without_query="${without_query%/}"
-
-  local userinfo host_port credentials method password parsed_host parsed_port
-  if [[ "$without_query" == *@* ]]; then
-    userinfo="${without_query%%@*}"
-    host_port="${without_query#*@}"
-    if [[ "$userinfo" == *:* ]]; then
-      credentials="$(url_decode "$userinfo")" || { warn "Shadowsocks 凭据编码无效"; return 1; }
-    else
-      credentials="$(base64_decode "$userinfo")" || { warn "Shadowsocks 凭据 Base64 编码无效"; return 1; }
-    fi
-  else
-    local decoded
-    decoded="$(base64_decode "$without_query")" || { warn "Shadowsocks 链接编码无效"; return 1; }
-    [[ "$decoded" == *@* ]] || { warn "Shadowsocks 链接缺少服务器"; return 1; }
-    credentials="${decoded%%@*}"
-    host_port="${decoded#*@}"
-  fi
-  [[ "$credentials" == *:* ]] || { warn "Shadowsocks 链接缺少加密方式或密码"; return 1; }
-  method="${credentials%%:*}"
-  password="${credentials#*:}"
-  parse_uri_host_port "$host_port" parsed_host parsed_port || { warn "Shadowsocks 服务器地址或端口无效"; return 1; }
-  method="${method,,}"
-  [[ "$method" =~ ^(2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305|aes-128-gcm|aes-256-gcm|chacha20-poly1305|chacha20-ietf-poly1305|xchacha20-poly1305|xchacha20-ietf-poly1305)$ ]] \
-    || { warn "Xray 不支持该 Shadowsocks 加密方式：$method"; return 1; }
-  [[ -n "$password" && ${#password} -le 4096 ]] || { warn "Shadowsocks 密码无效"; return 1; }
-
-  jq -n -c --arg tag "$tag" --arg address "$parsed_host" --argjson port "$parsed_port" \
-    --arg method "$method" --arg password "$password" '
-      {tag: $tag, protocol: "shadowsocks",
-       settings: {address: $address, port: $port, method: $method, password: $password}}
-    ' >"$candidate"
-}
-
-share_uri_to_json() {
-  case "$1" in
-    vless://*) vless_uri_to_json "$@" ;;
-    vmess://*) vmess_uri_to_json "$@" ;;
-    trojan://*) trojan_uri_to_json "$@" ;;
-    ss://*) shadowsocks_uri_to_json "$@" ;;
-    *) warn "支持 vless://、vmess://、trojan:// 和 ss:// 分享链接"; return 1 ;;
-  esac
-}
-
-import_proxy_uri() {
-  local uri default_name name tag candidate
-  read -r -p '请粘贴分享链接（vless/vmess/trojan/ss，0 返回）：' uri || return 1
-  [[ "$uri" != '0' ]] || return 0
-  default_name="$(proxy_uri_default_name "$uri")"
-  prompt_value_or_return name '代理名称' "$default_name" || return 0
-  tag="$(normalize_proxy_tag "$name")" || return 1
-  make_work_dir
-  candidate="${WORK_DIR}/${tag}.json"
-  share_uri_to_json "$uri" "$candidate" "$tag" || return 1
-  install_proxy_candidate "$candidate" "$tag"
-}
-
-add_guided_proxy() {
-  local protocol="$1"
-  local name tag address port user password candidate
-  prompt_value_or_return name '代理名称' "$protocol" || return 0
-  tag="$(normalize_proxy_tag "$name")" || return 1
-  read -r -p '服务器地址（0 返回）：' address || return 1
-  [[ "$address" != '0' ]] || return 0
-  read -r -p '服务器端口（0 返回）：' port || return 1
-  [[ "$port" != '0' ]] || return 0
-  validate_server_address "$address" || { warn "代理服务器地址无效"; return 1; }
-  validate_port "$port" || { warn "代理服务器端口无效"; return 1; }
-  port="$((10#$port))"
-  read -r -p '用户名（留空表示无认证，0 返回）：' user || return 1
-  [[ "$user" != '0' ]] || return 0
-  password=''
-  if [[ -n "$user" ]]; then
-    read -r -s -p 'Password: ' password
-    printf '\n'
-  fi
-  make_work_dir
-  candidate="${WORK_DIR}/${tag}.json"
-  jq -n -c --arg tag "$tag" --arg protocol "$protocol" --arg address "$address" \
-    --argjson port "$port" --arg user "$user" --arg pass "$password" '
-      {
-        tag: $tag,
-        protocol: $protocol,
-        settings: ({address: $address, port: $port}
-          + if $user == "" then {} else {user: $user, pass: $pass} end)
-      }
-    ' >"$candidate"
-  install_proxy_candidate "$candidate" "$tag"
-}
-
-delete_proxy_outbound() {
-  local tag target backup routes_backup
-  select_proxy_tag tag || return 0
-  target="${PROXY_DIR}/${tag}.json"
-  [[ -f "$target" ]] || { warn "找不到代理：$tag"; return 1; }
-  prompt_yes_no PROXY_DELETE_CONFIRM "删除 ${tag} 及其分流规则？" off
-  [[ "$PROXY_DELETE_CONFIRM" == "on" ]] || { info "已取消"; return 0; }
-  install -d -m 0700 "${BACKUP_DIR}/deleted-proxies"
-  backup="${BACKUP_DIR}/deleted-proxies/${tag}-$(date -u +%Y%m%dT%H%M%SZ).json"
-  make_work_dir
-  routes_backup="${WORK_DIR}/routes.conf.backup"
-  cp -a "$ROUTES_FILE" "$routes_backup"
-  mv "$target" "$backup"
-  remove_route_record "$tag"
-  if ! apply_manager_change; then
-    mv "$backup" "$target"
-    cp -a "$routes_backup" "$ROUTES_FILE"
-    return 1
-  fi
-  info "代理已删除；可恢复备份：$backup"
-}
-
 run_proxy_manager() {
   prepare_manager_context
   [[ -t 0 && $NON_INTERACTIVE -eq 0 ]] || die "proxy management requires an interactive terminal"
@@ -2554,7 +3018,7 @@ run_proxy_manager() {
     printf '\n第三方代理出口管理\n'
     cat <<'EOF'
   1) 查看已导入代理
-  2) 导入分享链接（VLESS / VMess / Trojan / Shadowsocks）
+  2) 导入分享链接（VLESS / VMess / Trojan / SS / SOCKS5 / HTTP）
   3) 向导添加 SOCKS5 代理
   4) 向导添加 HTTP 代理
   5) 删除已导入代理
@@ -2574,6 +3038,9 @@ EOF
   done
 }
 
+# ==============================================================================
+# 13. High-Level Core Actions (Install, Configure, Update, Geodata, Status, etc.)
+# ==============================================================================
 run_install() {
   require_root
   require_linux_systemd
@@ -2654,13 +3121,13 @@ select_xray_version() {
   done < <(recent_xray_versions)
 
   while true; do
-    printf '\n可用 Xray Core 版本\n'
+    printf '\n可用 Xray Core 版本列表：\n'
     printf '  1) latest（最新稳定版）\n'
     for ((index = 1; index < ${#versions[@]}; index++)); do
       printf '  %s) %s\n' "$((index + 1))" "${versions[$index]}"
     done
     printf '  0) 返回\n'
-    read -r -p '请选择版本 [1]：' choice || return 1
+    read -r -p '请选择目标版本编号 [1]：' choice || return 1
     choice="${choice:-1}"
     [[ "$choice" != '0' ]] || return 1
     if [[ "$choice" =~ ^[0-9]+$ ]] \
@@ -2678,18 +3145,23 @@ run_update() {
   acquire_lock
   install_dependencies
   [[ -x "$XRAY_BIN" ]] || die "Xray is not installed; run the install action first"
+
+  local current_version
+  current_version="$("$XRAY_BIN" version 2>/dev/null | awk 'NR == 1 {print $2}')"
+  printf '\n当前已安装 Xray 版本：%s\n' "${current_version:-未知}"
+
   if (( NON_INTERACTIVE == 0 && XRAY_VERSION_EXPLICIT == 0 )) && [[ -t 0 ]]; then
     if ! select_xray_version XRAY_VERSION; then
-      info "已取消更新"
+      info "已取消版本更新"
       return 0
     fi
   fi
+
   download_xray_release
   if [[ -f "$CONFIG_FILE" ]]; then
     validate_config "${XRAY_RELEASE_DIR}/xray" "$CONFIG_FILE" "$XRAY_RELEASE_DIR"
   fi
-  local current_version snapshot
-  current_version="$($XRAY_BIN version 2>/dev/null | awk 'NR == 1 {print $2}')"
+  local snapshot
   snapshot="$(snapshot_existing_installation)"
   if ! install_release_files; then
     restore_snapshot "$snapshot"
@@ -2699,6 +3171,32 @@ run_update() {
     start_service_or_rollback "$snapshot"
   fi
   info "Xray Core updated from ${current_version:-unknown} to ${RESOLVED_XRAY_VERSION}"
+}
+
+run_update_geodata() {
+  require_root
+  require_linux_systemd
+  acquire_lock
+  install_dependencies
+  make_work_dir
+  local geo_dir="${WORK_DIR}/geodata"
+  download_geofiles "$geo_dir"
+
+  if [[ -x "$XRAY_BIN" && -f "$CONFIG_FILE" ]]; then
+    validate_config "$XRAY_BIN" "$CONFIG_FILE" "$geo_dir"
+  fi
+
+  local snapshot
+  snapshot="$(snapshot_existing_installation)"
+  if ! install_geodata_files "$geo_dir"; then
+    restore_snapshot "$snapshot"
+    die "failed to install GeoFiles; previous files restored"
+  fi
+
+  if systemctl is-active --quiet xray.service 2>/dev/null; then
+    systemctl restart xray.service || warn "failed to restart Xray service after geodata update"
+  fi
+  info "GeoFiles (geoip.dat & geosite.dat) updated successfully"
 }
 
 validate_recursive_removal_target() {
@@ -2797,8 +3295,8 @@ run_status() {
   fi
   if [[ -f "$STATE_FILE" ]]; then
     load_state
-    printf 'Port: %s/tcp\nSNI: %s\nIP preference: IPv%s first\nWARP: %s\n' \
-      "$SAVED_PORT" "$SAVED_SNI" "$SAVED_IP_PREFERENCE" "$SAVED_WARP_ENABLED"
+    printf 'Port: %s/tcp\nSNI: %s\nNetwork: %s\nDirect Strategy: %s\nIP preference: IPv%s first\nWARP: %s\n' \
+      "$SAVED_PORT" "$SAVED_SNI" "${SAVED_NETWORK:-tcp}" "${SAVED_DIRECT_STRATEGY:-$(direct_strategy)}" "$SAVED_IP_PREFERENCE" "$SAVED_WARP_ENABLED"
     [[ -s "$ROUTES_FILE" ]] && printf 'Routing rules: %s\n' "$(awk -F'|' 'NF == 2 {count++} END {print count + 0}' "$ROUTES_FILE")"
     if [[ -d "$PROXY_DIR" ]]; then
       local proxy_count
@@ -2817,6 +3315,7 @@ dispatch_action() {
     install) run_install ;;
     configure) run_configure ;;
     update) run_update ;;
+    geodata) run_update_geodata ;;
     warp) run_warp_manager ;;
     routing) run_routing_manager ;;
     proxy) run_proxy_manager ;;
@@ -2827,20 +3326,26 @@ dispatch_action() {
   esac
 }
 
+# ==============================================================================
+# 14. Main Interactive Menu & Program Entry
+# ==============================================================================
 interactive_main_menu() {
   while true; do
     cat <<'EOF'
 
-Xray 节点管理
-  1) 一键安装或重装（含 WARP）
-  2) 逐项修改节点设置
-  3) 管理分流规则
-  4) 导入或管理第三方代理
-  5) 更新 Xray Core
-  6) 查看运行状态
-  7) 显示客户端链接
-  8) 查看近期 Xray 版本
-  9) 一键卸载并清除
+========================================
+  Xray 节点管理 (VLESS REALITY / XHTTP)
+========================================
+  1) 一键安装 / 重装节点
+  2) 节点与传输设置 (端口/SNI/传输协议/出口策略)
+  3) 分流规则管理 (Direct V4/V6/WARP/代理分流)
+  4) 第三方代理出口管理 (导入链接 / SOCKS5 / HTTP)
+  5) WARP 出口管理 (开关 / 状态 / 分流)
+  6) 更新 GeoFiles (GeoIP & GeoSite 规则库)
+  7) Xray Core 版本管理与更新 (查看/升级/切换)
+  8) 查看运行状态与配置
+  9) 显示客户端连接链接
+ 10) 一键卸载并清除节点
   0) 退出
 EOF
     local choice selected_action
@@ -2850,11 +3355,12 @@ EOF
       2) selected_action='configure' ;;
       3) selected_action='routing' ;;
       4) selected_action='proxy' ;;
-      5) selected_action='update' ;;
-      6) selected_action='status' ;;
-      7) selected_action='client' ;;
-      8) selected_action='versions' ;;
-      9) selected_action='uninstall' ;;
+      5) selected_action='warp' ;;
+      6) selected_action='geodata' ;;
+      7) selected_action='update' ;;
+      8) selected_action='status' ;;
+      9) selected_action='client' ;;
+      10) selected_action='uninstall' ;;
       0) info 'bye'; return 0 ;;
       *) warn "invalid menu selection"; pause_menu; continue ;;
     esac

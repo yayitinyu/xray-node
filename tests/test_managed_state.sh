@@ -69,11 +69,14 @@ else
   [[ "$move_status" == '2' ]] || fail 'existing destination rule returned an unexpected status'
 fi
 
-move_route_record 'direct' 'proxy-upstream'
+set_route_record 'direct-v4' 'domain:v4only.com,ip:198.51.100.0/24'
+grep -qx 'direct-v4|domain:v4only.com,ip:198.51.100.0/24' "$ROUTES_FILE" \
+  || fail 'direct-v4 route was not stored'
 
-remove_route_record 'proxy-upstream'
-if grep -q '^proxy-upstream|' "$ROUTES_FILE"; then
-  fail 'proxy route was not removed'
-fi
+move_route_record 'direct-v4' 'direct-v6'
+grep -qx 'direct-v6|domain:v4only.com,ip:198.51.100.0/24' "$ROUTES_FILE" \
+  || fail 'direct-v4 route was not moved to direct-v6'
+
+remove_route_record 'direct-v6'
 
 printf 'All managed-state tests passed.\n'

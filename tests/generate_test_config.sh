@@ -30,14 +30,23 @@ trojan_uri_to_json \
 SS_USERINFO="$(printf '%s' 'chacha20-ietf-poly1305:test-password' | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
 shadowsocks_uri_to_json "ss://${SS_USERINFO}@ss.example.com:8388" \
   "${PROXY_DIR}/proxy-shadowsocks.json" 'proxy-shadowsocks'
+socks_uri_to_json 'socks5://socksuser:sockspass@192.0.2.10:1080' \
+  "${PROXY_DIR}/proxy-socks.json" 'proxy-socks'
+http_uri_to_json 'https://httpuser:httppass@192.0.2.20:8443' \
+  "${PROXY_DIR}/proxy-http.json" 'proxy-http'
+
 printf '%s\n' \
   'warp|geosite:google,domain:example.com,ip:1.1.1.1/32' \
-  'proxy-upstream|geosite:netflix,domain:chatgpt.com,ip:2001:db8::/32' >"$ROUTES_FILE"
+  'proxy-upstream|geosite:netflix,domain:chatgpt.com,ip:2001:db8::/32' \
+  'direct-v4|domain:v4.example.com' \
+  'direct-v6|domain:v6.example.com' >"$ROUTES_FILE"
 
 PORT=443
 SNI='www.lovelive-anime.jp'
 SERVER_ADDRESS='2001:db8::1'
 IP_PREFERENCE=6
+DIRECT_STRATEGY='UseIPv6'
+NETWORK='tcp'
 WARP_ENABLED="${TEST_WARP_ENABLED:-on}"
 WARP_GEOSITES=''
 FIREWALL_MODE='none'
@@ -52,7 +61,33 @@ jq -e '
     and (.domain | index("geosite:netflix")) != null
     and (.domain | index("domain:chatgpt.com")) != null
     and (.ip | index("2001:db8::/32")) != null)
+  and any(.routing.rules[];
+    .ruleTag == "managed-to-direct-v4"
+    and (.domain | index("domain:v4.example.com")) != null)
+  and any(.routing.rules[];
+    .ruleTag == "managed-to-direct-v6"
+    and (.domain | index("domain:v6.example.com")) != null)
+  and any(.outbounds[]; .tag == "direct" and .settings.targetStrategy == "UseIPv6")
+  and any(.outbounds[]; .tag == "direct-v4" and .settings.targetStrategy == "UseIPv4")
+  and any(.outbounds[]; .tag == "direct-v6" and .settings.targetStrategy == "UseIPv6")
   and any(.outbounds[]; .tag == "proxy-vmess" and .protocol == "vmess")
   and any(.outbounds[]; .tag == "proxy-trojan" and .protocol == "trojan")
   and any(.outbounds[]; .tag == "proxy-shadowsocks" and .protocol == "shadowsocks")
+  and any(.outbounds[]; .tag == "proxy-socks" and .protocol == "socks")
+  and any(.outbounds[]; .tag == "proxy-http" and .protocol == "http")
 ' "$OUTPUT_CONFIG" >/dev/null
+
+# Test XHTTP configuration generation
+NETWORK='xhttp'
+XHTTP_PATH='/custom_xhttp'
+XHTTP_MODE='auto'
+XHTTP_CONFIG="${OUTPUT_CONFIG}.xhttp.json"
+write_config "$XHTTP_CONFIG"
+
+jq -e '
+  .inbounds[0].streamSettings.network == "xhttp"
+  and .inbounds[0].streamSettings.security == "reality"
+  and .inbounds[0].streamSettings.xhttpSettings.path == "/custom_xhttp"
+  and .inbounds[0].streamSettings.xhttpSettings.mode == "auto"
+  and (.inbounds[0].settings.clients[0].flow == null or .inbounds[0].settings.clients[0].flow == "")
+' "$XHTTP_CONFIG" >/dev/null
